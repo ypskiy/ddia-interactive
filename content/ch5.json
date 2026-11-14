@@ -1,0 +1,1150 @@
+{
+  "id": "ch5",
+  "num": 5,
+  "part": "I",
+  "title": "编码与演化",
+  "titleEn": "Encoding and Evolution",
+  "tagline": "跨版本、跨进程安全传递字节，支撑系统不停机滚动升级",
+  "coreQuestions": [
+    "为什么滚动升级和长期共存的客户端迫使系统同时做到向后兼容与向前兼容，且写回时不能丢掉未知字段？",
+    "同样是二进制编码，为什么二进制 JSON 省空间有限，而 Protocol Buffers 和 Avro 却能压到一半大小？",
+    "既然数据库、Web 服务、持久化工作流和消息代理都会传字节，各自的编码方、解码方与兼容策略有什么差异？",
+    "为什么把远程网络请求包装成本地函数调用的 RPC 位置透明性有根本缺陷，但在 actor 模型里却更好用？"
+  ],
+  "summary": "应用持续演进，滚动升级与多版本客户端让新旧代码长期并存，系统必须同时维持向后和向前兼容并保留未知字段。前半章对比三类编码：绑定语言且存安全隐患的内置编码；通用的 JSON、XML 与 CSV 及其类型精度缺陷；以及靠字段标签压缩的 Protocol Buffers 和用双模式对齐的 Avro。后半章拆解四种数据流：数据长寿的数据库、靠服务发现运行的 REST/gRPC、用日志重放的工作流引擎及异步消息代理和分布式 actor。",
+  "takeaways": [
+    "滚动升级和用户端升级滞后让新旧版本长期并存，系统必须兼顾向后兼容（新读旧）与向前兼容（旧读新），且旧代码读改写回时应保留未知字段。",
+    "语言内置编码（如 Java Serializable、Python pickle）锁死技术栈、忽视版本演化、效率偏低，且允许反序列化实例化任意类而制造安全漏洞。",
+    "JSON、XML 和 CSV 的真正优势是跨组织达成一致，但存在大整数（超 2⁵³）在 JS 下失真、缺乏原生二进制字符串以及模式体系复杂等问题。",
+    "MessagePack 等二进制 JSON 不带外部模式，仍需把字段名编进字节流，压缩幅度有限；Protocol Buffers 用数字标签代字段名，标签号不可改或复用，字段名可自由改。",
+    "Avro 数据流最紧凑且不带标签号，全靠解码时并排比对写入者模式与读取者模式并按字段名对齐来演进，增删字段必须带默认值，也更契合动态生成模式。",
+    "网络请求有超时不知成败、重试需幂等、延迟波动和参数序列化等本质特征，强行追求本地函数式的位置透明性并不现实；而本身假定消息可丢失的 actor 模型更契合位置透明性。",
+    "数据库中五年前写入的老记录仍与新数据混存，必须长期兼容；服务调用常可先升服务端（请求向后、响应向前）；持久化工作流则要求确定性代码及按版本隔离重放。"
+  ],
+  "sections": [
+    {
+      "id": "sec_encoding_formats",
+      "gist": "跨进程传数据须在内存指针结构和自包含字节序列间编解码，也有少许零拷贝格式。",
+      "points": [
+        "内存结构大量用指针为 CPU 优化，落盘或走网络则必须编码成自包含字节序列。",
+        "为避免与第 8 章事务的“可串行化”混淆，本章统一用“编码”和“解码”指代序列化与反序列化。",
+        "数据库算子直算压缩列数据，以及 Cap'n Proto、FlatBuffers 等零拷贝格式可跳过显式编解码转换。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "id96",
+      "gist": "语言内置编码省事但绑定单一语言、疏于版本兼容、性能差且易引入任意类反序列化漏洞。",
+      "points": [
+        "Java Serializable、Python pickle、Ruby Marshal 与 Kryo 等深度绑定单一语言生态，难跨组织集成。",
+        "解码时能实例化任意类的特性常成为远程代码执行（RCE）等安全漏洞源头，且效率与兼容性常被忽视。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_encoding_json",
+      "gist": "JSON、XML 和 CSV 跨语言通用，但有大整数精度丢失和转义含糊缺陷。",
+      "points": [
+        "XML 与 CSV 不靠外部模式分不清数字与数字串；JSON 虽分字符串和数值，却不分整数与浮点数。",
+        "大于 2⁵³ 的 64 位整数在按双精度浮点解析的 JS 中会失真，X 只好在 JSON 里同时给数字和十进制串。",
+        "JSON/XML 不支持原始二进制字节，借 Base64 编码会让体积膨胀 33%；跨组织交换时共识本身比效率更重要。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "json-schema",
+      "gist": "JSON 模式用于在 OpenAPI 等处约束字段结构，但规则庞杂演化难。",
+      "points": [
+        "支持字符串、整数、对象等类型与最小值、正则等精细校验，被 OpenAPI、MongoDB 与 Postgres 扩展采用。",
+        "默认 additionalProperties 为 true（开放内容模型），配合 patternProperties、if/else 等机制令演化较难。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "binary-encoding",
+      "gist": "MessagePack 等二进制 JSON 无外部模式，仍编入完整字段名。",
+      "points": [
+        "MessagePack、CBOR、BSON 沿用 JSON 模型，仅略增二进制串或浮点区分，编码时必须保留字段名。",
+        "同一条示例记录，去空白 JSON 占 81 字节，MessagePack 仅缩至 66 字节，为这点空间牺牲可读性未必划算。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_encoding_protobuf",
+      "gist": "Protobuf 凭模式生成多语言代码，靠数字标签与变长整数大幅压缩体积。",
+      "points": [
+        "Protobuf（及 Thrift）通过简洁 IDL 只定义字段名与类型并生成各语言类，不支持复杂值范围验证。",
+        "编码放弃字段名，把类型和数字标签塞进同一字节并用 varint 编码整数，示例记录仅占 33 字节。",
+        "列表靠 repeated 修饰符让同一字段标签重复出现，负 int64 占 10 字节而 ZigZag sint32/64 对小负数更省。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "field-tags-and-schema-evolution",
+      "gist": "Protobuf 编码完全依赖标签号，因此字段名可随便改但标签号永不可改或复用。",
+      "points": [
+        "新增字段配新标签号：旧代码靠类型注解跳过它（向前兼容，需留心保留未知字段），新代码读旧数据填默认值。",
+        "删字段必须把旧标签号标为 reserved 永不复用；改类型虽部分允许但可能发生 64 位截断为 32 位的问题。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_encoding_avro",
+      "gist": "Avro 模式不含标签号，字节流只按顺序拼出纯字段值，体积最为紧凑。",
+      "points": [
+        "Avro 同时提供面向人的 IDL 和方便机器处理的 JSON 模式，编码字节流里没有任何字段名、标签或类型注解。",
+        "由于毫无自描述标识，解码器必须严格按写入时一模一样的字段顺序与模式来解析这一串纯数值。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "the-writers-schema-and-the-readers-schema",
+      "gist": "Avro 解码时同时手握写入者与读取者两份模式，按字段名配对来自动消除版本差异。",
+      "points": [
+        "写入者模式必须与编码时完全一致，读取者模式则反映读代码当前期望的字段结构，两者可以不同。",
+        "Avro 引擎按字段名对齐两者：字段顺序差异自动重排，写入者多出的字段忽略，读取者新增字段填默认值。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "schema-evolution-rules",
+      "gist": "Avro 要保持双向兼容只能增删有默认值的字段，且空值必须显式声明进联合类型。",
+      "points": [
+        "加无默认值字段会破坏向后兼容，删无默认值字段会破坏向前兼容；改字段名设 alias 或加联合分支仅向后兼容。",
+        "Avro 变量默认不可为 null，必须用 union { null, ... } 声明；1.12.0 前要求 null 排在默认值对应的首分支。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "but-what-is-the-writers-schema",
+      "gist": "Avro 靠文件头、每条记录前缀版本号或连接建立时协商这三种方式获知写入者模式。",
+      "points": [
+        "大文件（如对象容器文件）只在开头写一次写入者模式，适合数百万条同模式记录。",
+        "逐条写库时在每条记录前缀模式版本号（如 Confluent Schema Registry），双向网络 RPC 则建连时协商一次。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "dynamically-generated-schemas",
+      "gist": "免除手工分配和锁定标签号，让 Avro 在从数据库等外部动态生成模式时明显占优。",
+      "points": [
+        "把关系表转为二进制导出时，表结构增删列只需直接重生成 Avro JSON 模式并按列名自动对接旧读取者。",
+        "换用 Protobuf 则须小心翼翼维护列名到不可复用数字标签的映射，动态生成模式并非 Protobuf 的设计目标。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_encoding_schemas",
+      "gist": "基于模式的二进制格式紧凑且能自动同步文档、做静态类型检查和部署前兼容性校验。",
+      "points": [
+        "思想和 1984 年的 ASN.1 同源但更简明易用，而数据库自带网络协议多采用配合 ODBC/JDBC 驱动的专有编码。",
+        "相比无模式 JSON，模式驱动编码让模式即实时文档，且能靠模式注册表在上线前拦截不兼容改动。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_encoding_dataflow",
+      "gist": "系统内不同进程通过数据库、服务、工作流和异步消息传数据，兼容性本质看谁编谁解。",
+      "points": [
+        "前两章讲的格式和兼容性规则，决定了各部件能否在不推倒重来的前提下独立上线新版本。",
+        "看懂一条数据流是谁负责编码、谁负责解码，就能推导出它对向前和向后兼容的实际要求。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_encoding_dataflow_db",
+      "gist": "经由数据库写入等于给未来的自己发消息，多实例并存与滚动升级要求同时双向兼容。",
+      "points": [
+        "至少必须向后兼容才能让未来新版进程读懂过去写的数据；滚动升级时新写入还会被旧实例读到，故须向前兼容。",
+        "旧版本读取新写入再改写回库时若不保留未知字段，极易无意中抹掉新版新增的业务数据。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "different-values-written-at-different-times",
+      "gist": "数据比代码更长寿，库里混存多代老编码数据，模式演化比全表重写迁移代价低得多。",
+      "points": [
+        "服务端代码几分钟就能换完，但五年前落盘的记录不会自动重写，全表迁模式在大数据上代价高昂。",
+        "加可空列免重写即可呈现统一模式假象，但拆分字段等复杂结构迁移在应用中保持双向兼容仍是难题。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "archival-storage",
+      "gist": "定期转储快照或进数仓时反正都要全量复制，正好趁机统一用最新模式与列式压缩编码。",
+      "points": [
+        "源库可能混着不同历史年代的多版模式，快照归档时全部按最新模式重新编码可保持副本一致。",
+        "一次写成后不再改动，非常适合写进 Avro 对象容器文件或 Parquet 这类分析列式格式。"
+      ],
+      "importance": 1
+    },
+    {
+      "id": "sec_encoding_dataflow_rpc",
+      "gist": "服务通过应用专用 API 封装业务逻辑，微服务团队独立迭代依赖跨版本的接口兼容。",
+      "points": [
+        "与可跑任意查询的数据库不同，服务只开放预定义输入输出的专用 API，实现细粒度封装与访问控制。",
+        "每个团队独立发布微服务意味着客户端和服务端新旧版本长期交错运行，接口编码必须保持演化兼容。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_web_services",
+      "gist": "Web 服务走 HTTP 通信，主流分成 REST 与 gRPC 两条路线。",
+      "points": [
+        "REST 沿用 HTTP URL 资源、缓存、认证和协商原则；服务可用 OpenAPI 或 gRPC 服务定义描述契约。",
+        "FastAPI 等先写代码生成 IDL，gRPC 则先写 IDL 再生成各语言服务端骨架与客户端 SDK，并能校对兼容性。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_problems_with_rpc",
+      "gist": "RPC 把网络请求伪装成本地函数，但超时、重试与高波动延迟暴露根本差异。",
+      "points": [
+        "从 RMI、DCOM、CORBA 到 SOAP，过度复杂与忽略兼容性反复踩坑；位置透明性抹不掉网络的不可靠本质。",
+        "网络请求会遇到不知成功与否的超时、需靠幂等防止重试重复执行、耗时剧烈波动及跨语言大整数转换难题。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_encoding_service_discovery",
+      "gist": "多实例服务靠硬件、软件负载均衡、DNS、集中服务发现系统或边车服务网格路由流量。",
+      "points": [
+        "DNS 易受缓存和传播延迟影响拿到已下线 IP；服务发现系统靠注册中心加心跳与元数据更适配动态集群。",
+        "Istio、Linkerd 等服务网格将软件负载均衡与服务发现放进同机边车代理，统一接管 mTLS 加密与调用观测。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "data-encoding-and-evolution-for-rpc",
+      "gist": "先升服务端再升客户端要求请求向后兼容、响应向前兼容，跨组织常需多版本。",
+      "points": [
+        "可控内部服务可按各自格式规则（Protobuf、Avro、JSON 增可选字段）保证请求向后、响应向前兼容。",
+        "面对不受控的第三方外部客户端，破坏性改动往往需靠 URL、Accept 头或 API 密钥绑定同时维护多版 API。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_encoding_dataflow_workflows",
+      "gist": "工作流引擎用编排器调度跨服务多步任务，服务于 ETL、可视化流与长事务。",
+      "points": [
+        "跨服务支付等多步任务图在 Temporal 中称活动、在别处称持久函数，但核心编排调度逻辑相通。",
+        "Airflow/Dagster 偏重数据 ETL，Camunda/Orkes 擅长 BPMN 图形化编排，Temporal/Restate 则聚焦持久化执行。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "durable-execution",
+      "gist": "持久化执行靠 WAL 重放获得恰好一次语义，但要求代码确定性且难改顺序。",
+      "points": [
+        "任务崩溃重跑时跳过日志里已成功的外部调用并直接喂回旧结果，从而跨多个无共享事务的服务凑出恰好一次语义。",
+        "第三方网关仍需支持幂等；更棘手的是代码必须完全确定性，且改调用顺序会破坏历史工作流重放，需多版本并行部署。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_encoding_dataflow_msg",
+      "gist": "事件驱动架构经消息代理异步缓冲和投递消息，免去服务直连与发现并解耦发布与消费。",
+      "points": [
+        "消息代理能在接收方挂掉或过载时充当缓冲、崩溃恢复后自动重投，还能把同一条消息扇出给多个订阅者。",
+        "异步发送发完即忘，若需要回执也可在独立响应通道上模拟同步等待。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "message-brokers",
+      "gist": "消息代理支持队列与广播主题，多靠注册表或 AsyncAPI 规范消息体。",
+      "points": [
+        "RabbitMQ、Kafka 到云端 Kinesis/PubSub 都传任意字节，靠 Protobuf/Avro 加模式注册表防消费端解析崩坏。",
+        "许多代理消费后删消息，事件溯源场景则需无限保留；若消费者转发布消息到下游主题，同样注意保留未知字段。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "distributed-actor-frameworks",
+      "gist": "Actor 本来就假定消息可能丢失，使分布式框架比 RPC 更自然跨越网络。",
+      "points": [
+        "Actor 用隔离的本地状态和每次单消息异步处理规避锁与死锁，Akka、Orleans、Erlang/OTP 将其透明扩至多机。",
+        "因为单进程内就不保证必达，扩展到跨机编解码传递只多了延迟差别；节点滚动升级依然要遵守双向兼容。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "summary",
+      "gist": "根据数据流向选对模式驱动编码并守住双向兼容，就能稳妥实现不停机滚动升级。",
+      "points": [
+        "语言内置编码仅限单语言且缺演化保障；文本格式易达成共识但类型含糊；模式驱动二进制兼具紧凑与强演化契约。",
+        "数据库是写者编、读者解；RPC/REST 是双向请求响应互编互解；事件架构是发送节点编、接收节点解。",
+        "只要管好模式兼容规则和未知字段保留，系统就能在版本交错中频繁发小步快跑的滚动更新。"
+      ],
+      "importance": 3
+    }
+  ],
+  "concepts": [
+    {
+      "id": "rolling-upgrade",
+      "name": "滚动升级",
+      "en": "Rolling Upgrade",
+      "aliases": ["逐步发布", "staged rollout"],
+      "def": "分批把新版本代码依次部署到少数节点确认正常后再推广至全集群的不停机发布策略。",
+      "detail": "滚动升级免除了服务停机，鼓励高频次小步发布，也能在新版本酿成大面积故障前及时发现并回滚，极大提升可演化性。由于升级期间旧节点和新节点必定同时在线，它直接倒逼数据编码必须同时支持向后与向前兼容。",
+      "section": "sec_encoding_dataflow_db",
+      "importance": 3,
+      "systems": ["Kubernetes"]
+    },
+    {
+      "id": "backward-compatibility",
+      "name": "向后兼容",
+      "en": "Backward Compatibility",
+      "aliases": [],
+      "def": "较新版本的应用程序代码能够正确读取并解释由较旧版本代码写入的数据。",
+      "detail": "向后兼容通常较容易实现，因为编写新代码的开发者清楚旧数据格式，大不了保留解析旧格式的分支或按默认规则补全缺失新字段。它是数据跨越时间流经数据库以及服务端接收老客户端请求时的基本要求。",
+      "section": "field-tags-and-schema-evolution",
+      "importance": 3,
+      "systems": ["Protocol Buffers", "Avro", "JSON"]
+    },
+    {
+      "id": "forward-compatibility",
+      "name": "向前兼容",
+      "en": "Forward Compatibility",
+      "aliases": [],
+      "def": "较旧版本的应用程序代码能够正确读取并忽略新版本代码加入的未知部分，不至于崩溃出错。",
+      "detail": "向前兼容更难做到，因为旧代码写就时根本不知道未来会加什么新字段。编码格式必须允许旧代码跳过或忽略未知数据，并且若旧代码要改写该记录再存回，还必须小心原样保留未知字段防止数据丢失。",
+      "section": "field-tags-and-schema-evolution",
+      "importance": 3,
+      "systems": ["Protocol Buffers", "Avro", "JSON"]
+    },
+    {
+      "id": "unknown-field-preservation",
+      "name": "保留未知字段",
+      "en": "Unknown Field Preservation",
+      "aliases": [],
+      "def": "旧代码读取含新字段的记录、修改其余内容后再写回时，原封不动保留其不认识的新字段。",
+      "detail": "如果旧应用在解码时把记录反序列化成只含已知字段的强类型内存对象再重新编码写回，新版代码写入的新字段就会凭空消失（如图 5-1）。无论是数据库更新还是消息代理消费转推，都需要保留原始未知字节或字段。",
+      "section": "field-tags-and-schema-evolution",
+      "importance": 2,
+      "systems": ["Protocol Buffers"]
+    },
+    {
+      "id": "encoding",
+      "name": "编码",
+      "en": "Encoding",
+      "aliases": ["序列化", "编组", "serialization"],
+      "def": "将内存中使用指针的复杂数据结构转换为可落盘或经网络传输的自包含字节序列的过程。",
+      "detail": "反向将字节序列还原为内存对象的过程称为解码（或解析、反序列化、解组）。本书为避免与第 8 章事务语境里的“可串行化（serializability）”一词混淆，统一用“编码”指代数据格式转换。",
+      "section": "sec_encoding_formats",
+      "importance": 3,
+      "systems": ["JSON", "Protocol Buffers", "Avro"]
+    },
+    {
+      "id": "zero-copy-format",
+      "name": "零拷贝格式",
+      "en": "Zero-Copy Format",
+      "aliases": [],
+      "def": "无需显式编解码转换步骤，既能直接落在磁盘或网络上也能直接被运行时内存读取的数据格式。",
+      "detail": "Cap'n Proto 和 FlatBuffers 等格式通过精心对齐二进制字节偏移量，让程序映射字节缓冲即可直接访问字段，省去把扁平字节解析成指针对象的 CPU 与内存分配开销。分析数据库直接对磁盘加载上来的列压缩数据运算也有类似思想。",
+      "section": "sec_encoding_formats",
+      "importance": 2,
+      "systems": ["Cap'n Proto", "FlatBuffers"]
+    },
+    {
+      "id": "language-specific-encoding",
+      "name": "语言内置编码",
+      "en": "Language-Specific Encoding",
+      "aliases": ["特定语言编码"],
+      "def": "编程语言自带的内存对象字节化机制，如 Java Serializable 与 Python pickle。",
+      "detail": "虽然几行代码就能存下任意对象，但它把数据死锁在单一语言内，跨语言和跨组织集成极困难；版本演化通常靠事后打补丁、编码效率不佳；更严重的是解码需要能实例化任意类，一旦接收不可信字节就极易遭远程代码执行攻击。",
+      "section": "id96",
+      "importance": 2,
+      "systems": ["Java Serializable", "Python pickle", "Ruby Marshal", "Kryo"]
+    },
+    {
+      "id": "json",
+      "name": "JSON",
+      "en": "JavaScript Object Notation",
+      "aliases": [],
+      "def": "因浏览器原生支持和语法简明而成为主流跨语言文本交换格式的人类可读数据表示。",
+      "detail": "尽管比 XML 简洁且被几乎所有语言支持，JSON 不区分整数与浮点数也不规定精度，导致大于 2⁵³ 的 64 位 ID 在 JavaScript 等用双精度浮点的环境下丢失精度；它也不支持无字符编码的原始二进制串，迫使开发者用膨胀 33% 的 Base64 绕道。",
+      "section": "sec_encoding_json",
+      "importance": 3,
+      "systems": ["REST API", "MongoDB", "PostgreSQL"]
+    },
+    {
+      "id": "json-schema",
+      "name": "JSON 模式",
+      "en": "JSON Schema",
+      "aliases": [],
+      "def": "为 JSON 数据提供类型定义、数值边界及正则等复杂验证约束的声明式建模规范。",
+      "detail": "广泛应用于 OpenAPI 规范、Confluent/Apicurio 等模式注册表及 MongoDB、Postgres 验证扩展。默认采用允许额外字段的开放内容模型（additionalProperties 为 true），但支持条件分支与远程引用等复杂机制，往往使模式演化和推导变得沉重困难。",
+      "section": "json-schema",
+      "importance": 2,
+      "systems": ["OpenAPI", "Confluent Schema Registry", "MongoDB", "PostgreSQL"]
+    },
+    {
+      "id": "binary-json-encoding",
+      "name": "JSON 二进制编码",
+      "en": "Binary JSON Encoding",
+      "aliases": ["二进制 JSON"],
+      "def": "沿用 JSON 无外部模式模型、把字段名连同类型标记编进紧凑字节的格式如 MessagePack 和 BSON。",
+      "detail": "包括 MessagePack、CBOR、BSON、UBJSON、Smile 等。因为编码时并没有脱离文本模型的外部模式，所有字段名字符串（如 userName）仍须反复写进每一条编码记录里，实测例 5-2 只从 81 字节缩至 66 字节，性价比往往不如带模式的格式。",
+      "section": "binary-encoding",
+      "importance": 2,
+      "systems": ["MessagePack", "CBOR", "BSON", "Smile"]
+    },
+    {
+      "id": "protocol-buffers",
+      "name": "Protocol Buffers",
+      "en": "Protocol Buffers (protobuf)",
+      "aliases": ["protobuf"],
+      "def": "由 Google 开发的模式驱动二进制编码库，依靠数字字段标签和变长整数生成紧凑数据并支持多语言。",
+      "detail": "与 Apache Thrift 类似，用简洁 IDL 声明字段和唯一标签号后自动生成各语言编解码类。编码流彻底省掉字段名（示例记录仅 33 字节），把标签和类型打包进字节并通过类型注解跳过未知字段来演进，但必须严防篡改或复用用过的标签号。",
+      "section": "sec_encoding_protobuf",
+      "importance": 3,
+      "systems": ["Protocol Buffers", "Apache Thrift", "gRPC"]
+    },
+    {
+      "id": "interface-definition-language",
+      "name": "接口定义语言",
+      "en": "Interface Definition Language (IDL)",
+      "aliases": ["IDL"],
+      "def": "独立于具体编程语言、用来精确描述数据结构字段或服务 API 端点与类型契约的声明式语言。",
+      "detail": "在编码领域有 Protobuf IDL 和 Avro IDL，在 Web 服务领域有 OpenAPI（Swagger）和 gRPC 服务定义。工具既可根据 IDL 生成跨语言客户端 SDK 和服务端脚手架，也能自动生成文档并在上线前校验模式变更是否兼容。",
+      "section": "sec_encoding_protobuf",
+      "importance": 2,
+      "systems": ["Protocol Buffers", "Avro", "OpenAPI", "gRPC"]
+    },
+    {
+      "id": "field-tag",
+      "name": "字段标签",
+      "en": "Field Tag",
+      "aliases": ["标签号"],
+      "def": "在 Protobuf 或 ASN.1 等编码中替代字符串字段名、写进二进制字节流用来唯一指代字段的数字别名。",
+      "detail": "编码数据里完全不存字段名字而只存数字标签号（如 1、2、3），既省下大量空间又允许代码随时重命名字段而不影响已有字节流。反过来，已经分出去的标签号永不可更改含义，删掉字段后也必须标为保留（reserved）禁止日后复用。",
+      "section": "sec_encoding_protobuf",
+      "importance": 3,
+      "systems": ["Protocol Buffers", "Apache Thrift", "ASN.1"]
+    },
+    {
+      "id": "varint",
+      "name": "变长整数",
+      "en": "Variable-Length Integer (varint)",
+      "aliases": ["变长整数编码"],
+      "def": "让小整数占用较少字节、大整数按需占用更多字节以节省存储和网络体积的整数压缩编码。",
+      "detail": "在 Protobuf 和 Avro 中广泛采用，每个字节的最高位指示后续是否还有更多字节（如 1337 只占 2 字节）。需留意编码细节差异：Protobuf 采用 ZigZag 的 sint32/64 对小正负数都紧凑，而普通 int64 的负数在不含标签时固定占满 10 字节。",
+      "section": "sec_encoding_protobuf",
+      "importance": 2,
+      "systems": ["Protocol Buffers", "Avro"]
+    },
+    {
+      "id": "schema-evolution",
+      "name": "模式演化",
+      "en": "Schema Evolution",
+      "aliases": [],
+      "def": "随业务变更在不中断系统运行、不重写全量历史数据的前提下安全修改和升级数据结构模式的机制。",
+      "detail": "依托明确的兼容性规则（如 Protobuf 的新增与保留字段标签、Avro 的读写模式对齐加默认值），模式演化让基于强模式的二进制格式也能享有与读时模式无模式库同等的敏捷迭代能力，并额外换来文档同步、静态检查和上线前拦截能力。",
+      "section": "field-tags-and-schema-evolution",
+      "importance": 3,
+      "systems": ["Protocol Buffers", "Avro", "Confluent Schema Registry"]
+    },
+    {
+      "id": "avro",
+      "name": "Apache Avro",
+      "en": "Apache Avro",
+      "aliases": ["Avro"],
+      "def": "2009 年起源于 Hadoop 的模式驱动二进制编码格式，数据流不含字段标签，靠读写双模式对齐解码。",
+      "detail": "提供 IDL 和 JSON 两种模式写法。因为编码流只依次拼出各字段纯值（示例记录压到最极致的 32 字节），读取时必须把与写入时完全一致的写入者模式和期望的读取者模式按字段名匹配。免去手管标签号使它极为擅长动态生成数据库转储模式。",
+      "section": "sec_encoding_avro",
+      "importance": 3,
+      "systems": ["Apache Avro", "Apache Hadoop", "Apache Kafka"]
+    },
+    {
+      "id": "writer-schema",
+      "name": "写入者模式",
+      "en": "Writer's Schema",
+      "aliases": [],
+      "def": "应用程序在将记录编码成字节流写入文件、数据库或网络时所遵循的那个精确版本模式。",
+      "detail": "因为 Avro 字节流里毫无字段和类型标记，任何读取方想解码一段 Avro 数据，手里必须先拿到与编码时刻分毫不差的写入者模式。实践中通常靠文件头（对象容器文件）、每条记录开头的版本号或网络连接握手协商来获取。",
+      "section": "the-writers-schema-and-the-readers-schema",
+      "importance": 3,
+      "systems": ["Apache Avro", "Confluent Schema Registry"]
+    },
+    {
+      "id": "reader-schema",
+      "name": "读取者模式",
+      "en": "Reader's Schema",
+      "aliases": [],
+      "def": "解码应用程序在当前代码版本中期望读取到的记录结构、字段名及类型的模式定义。",
+      "detail": "读取者模式不必和写入者模式相同。Avro 解码引擎将写入者模式与读取者模式并排比对，按字段名自动重排字段顺序，忽略写入方多余的字段，并为读取方新增而写入方没有的字段填入声明的默认值。",
+      "section": "the-writers-schema-and-the-readers-schema",
+      "importance": 3,
+      "systems": ["Apache Avro"]
+    },
+    {
+      "id": "union-type",
+      "name": "联合类型",
+      "en": "Union Type",
+      "aliases": [],
+      "def": "在 Avro 中声明某个字段可以取多种指定类型（包括可显式包含 null 分支）的复合类型语法。",
+      "detail": "Avro 默认任何字段都禁止为 null，若字段可空必须写为如 union { null, long } 的形式，避免隐式空指针陷阱。按 1.11.3 及早先规范默认值需匹配首分支（1.12.0 起只需包含匹配分支），而向联合类型新增分支只向后兼容而不向前兼容。",
+      "section": "schema-evolution-rules",
+      "importance": 2,
+      "systems": ["Apache Avro"]
+    },
+    {
+      "id": "object-container-file",
+      "name": "对象容器文件",
+      "en": "Object Container File",
+      "aliases": [],
+      "def": "Avro 为存储成百万条同模式记录而设计的批处理文件格式，只在文件开头写入一次写入者模式。",
+      "detail": "逐条记录写模式会把二进制省下的空间全赔光，大文件归档或批处理导出时把同一套写入者模式放在文件头，后续几百万条记录只需紧挨着写紧凑纯值载荷即可。它非常适合一次写成不再改动的数据库归档转储与数据湖处理。",
+      "section": "but-what-is-the-writers-schema",
+      "importance": 2,
+      "systems": ["Apache Avro", "Apache Hadoop"]
+    },
+    {
+      "id": "schema-registry",
+      "name": "模式注册表",
+      "en": "Schema Registry",
+      "aliases": ["模式版本数据库"],
+      "def": "集中保存所有历史模式版本（常附自增整数 ID 或哈希）并在部署前自动检查兼容性规则的元数据服务。",
+      "detail": "无论是逐条记录写入数据库（如 LinkedIn Espresso）、还是 Kafka 与消息代理场景，每条编码记录只需前缀简短版本号即可查注册表取回写入者模式。它还充当与代码真实同步的权威文档，能拦下破坏向前或向后兼容的模式变更。",
+      "section": "but-what-is-the-writers-schema",
+      "importance": 3,
+      "systems": ["Confluent Schema Registry", "Red Hat Apicurio Registry", "LinkedIn Espresso"]
+    },
+    {
+      "id": "dataflow-through-databases",
+      "name": "经由数据库的数据流",
+      "en": "Dataflow Through Databases",
+      "aliases": ["流经数据库的数据流"],
+      "def": "写库进程把数据编码落盘、后续读库进程将其解码取出的跨时间进程通信模式。",
+      "detail": "好比向未来的自己发消息，必然要求向后兼容；同时由于多实例并行访问与滚动升级，旧实例常常会读到新实例刚写入的记录，所以也要求向前兼容并格外注意修改写回时保留未知字段，不能丢掉新版写入的数据。",
+      "section": "sec_encoding_dataflow_db",
+      "importance": 3,
+      "systems": ["PostgreSQL", "MySQL", "MongoDB"]
+    },
+    {
+      "id": "data-outlives-code",
+      "name": "数据比代码更长寿",
+      "en": "Data Outlives Code",
+      "aliases": [],
+      "def": "服务端应用几分钟就能全部替换成新代码，但磁盘数据库里依然混存着几年前按旧模式编码记录的规律。",
+      "detail": "除非付出高昂代价主动全盘重写，历史记录并不会随部署升级自动变成最新编码格式。这一现实要求数据库存储层和读代码长期面对跨越多个历史时期的编码混合，也解释了为何能安全跳过的模式演化比停机全表重写更受青睐。",
+      "section": "different-values-written-at-different-times",
+      "importance": 2,
+      "systems": []
+    },
+    {
+      "id": "schema-migration",
+      "name": "模式迁移",
+      "en": "Schema Migration",
+      "aliases": ["数据迁移"],
+      "def": "把已有数据集从旧模式重写转换到新模式结构的过程，在大数据集上往往十分昂贵。",
+      "detail": "像关系库加一个默认 null 的列通常不改写旧行，读取旧行时动态补 null，从而把成本摊掉；但若要把单值拆为多值或跨表挪字段，仍需应用层参与数据重写。如何在这种复杂重构期间全程保持向前和向后兼容至今仍是难题。",
+      "section": "different-values-written-at-different-times",
+      "importance": 2,
+      "systems": ["PostgreSQL", "MySQL"]
+    },
+    {
+      "id": "web-service",
+      "name": "Web 服务",
+      "en": "Web Service",
+      "aliases": [],
+      "def": "以 HTTP 作为底层传输协议在网络上提供应用专用 API 的通信方式，服务于客户端、微服务与跨组织集成。",
+      "detail": "虽然名字里带 Web，但它早已超出浏览器的范畴，涵盖移动/桌面端连后端、同一数据中心内部微服务互调以及不同企业后端通过 OAuth 或公共支付接口的跨互联网协作。底层 API 往往建立在 REST 或 gRPC 理念上。",
+      "section": "sec_web_services",
+      "importance": 2,
+      "systems": ["Spring Boot", "FastAPI", "gRPC"]
+    },
+    {
+      "id": "rest",
+      "name": "REST",
+      "en": "Representational State Transfer",
+      "aliases": ["RESTful API"],
+      "def": "建立在 HTTP 原则之上的服务设计风格，强调简单格式、用 URL 标识资源并复用 HTTP 原生机制。",
+      "detail": "相比试图伪装成本地函数调用的传统 RPC，REST 利用 HTTP 方法、缓存控制、身份认证和内容协商传递资源状态，承认网络状态传输与本地调用的本质区别。日常开发常结合 OpenAPI（Swagger）编写契约并收发 JSON 载荷。",
+      "section": "sec_web_services",
+      "importance": 3,
+      "systems": ["OpenAPI", "FastAPI", "Spring Boot"]
+    },
+    {
+      "id": "openapi",
+      "name": "OpenAPI",
+      "en": "OpenAPI (Swagger)",
+      "aliases": ["Swagger"],
+      "def": "用 JSON 或 YAML 配合 JSON 模式描述 HTTP 接口、模型与版本的 IDL。",
+      "detail": "既可以像 gRPC 那样先写契约再生成开发框架代码，也可由 FastAPI 等框架根据代码注解自动反向导出。配套工具链能自动生成交互式测试界面、多语言客户端 SDK 以及在 CI 阶段验证 API 模式改动是否保持兼容性。",
+      "section": "sec_web_services",
+      "importance": 2,
+      "systems": ["Swagger", "FastAPI", "Spring Boot"]
+    },
+    {
+      "id": "grpc",
+      "name": "gRPC",
+      "en": "gRPC",
+      "aliases": [],
+      "def": "使用 Protocol Buffers 定义接口和数据模式、生成各语言客户端与服务端脚手架的高性能 RPC 框架。",
+      "detail": "开发者先在 IDL 文件中定义消息结构和 RPC 服务方法，由工具链自动产出跨语言服务端桩代码和客户端 SDK。其演进兼容性直接继承自 Protocol Buffers 的字段标签规则，适合数据中心内部微服务高速通信。",
+      "section": "sec_web_services",
+      "importance": 3,
+      "systems": ["gRPC", "Protocol Buffers"]
+    },
+    {
+      "id": "rpc",
+      "name": "远程过程调用",
+      "en": "Remote Procedure Call (RPC)",
+      "aliases": ["RPC"],
+      "def": "通过网络向远端服务发起请求，并企图让其看起来与本地函数调用无异的通信模型与框架家族。",
+      "detail": "自 1970 年代延续至今，历经 RMI、DCOM、CORBA、SOAP 到现代 gRPC。前几代因绑定语言、过度复杂或忽视双向兼容而碰壁；根本原因在于网络调用面临丢包超时、非幂等重试风险、延迟剧烈波动以及跨语言类型转换，无法真正等同于本地调用。",
+      "section": "sec_problems_with_rpc",
+      "importance": 3,
+      "systems": ["gRPC", "Avro RPC", "CORBA", "SOAP"]
+    },
+    {
+      "id": "location-transparency",
+      "name": "位置透明性",
+      "en": "Location Transparency",
+      "aliases": [],
+      "def": "在编程抽象上刻意隐藏目标对象或服务究竟跑在本地进程还是远端机器上的设计目标。",
+      "detail": "RPC 追求的位置透明性存在根本缺陷，因为网络请求会遭遇无响应的超时、非幂等重放危机和数千倍波动延迟，无法伪装成本地内存指针调用。反倒是本来就假定单机内消息也可能丢失的 actor 模型里，位置透明性发挥得更加自然。",
+      "section": "sec_problems_with_rpc",
+      "importance": 2,
+      "systems": ["CORBA", "Akka", "Orleans", "Erlang/OTP"]
+    },
+    {
+      "id": "service-discovery",
+      "name": "服务发现",
+      "en": "Service Discovery",
+      "aliases": [],
+      "def": "让调用方在实例频繁上下线或扩缩容的动态网络环境中查询并定位可用服务地址的机制。",
+      "detail": "比起写死 IP、依赖硬件负载均衡或受缓存与传播延迟困扰的 DNS，专用的服务发现系统靠集中式注册表加实例定期心跳维护可用端点及分片归属、数据中心等元数据，供客户端或负载均衡器智能路由。",
+      "section": "sec_encoding_service_discovery",
+      "importance": 3,
+      "systems": ["Istio", "Linkerd", "DNS"]
+    },
+    {
+      "id": "load-balancing",
+      "name": "负载均衡",
+      "en": "Load Balancing",
+      "aliases": [],
+      "def": "将客户端请求分摊到同一个服务在多台机器上运行的多个实例上以提升可用性与可伸缩性的机制。",
+      "detail": "实现层次包括机房专用硬件设备、普通机器上的软件负载均衡器（如 Nginx、HAProxy）、返回多 IP 的 DNS 轮询，以及在每个宿主节点内部署本地边车代理并与服务发现打通的服务网格（如 Istio、Linkerd）。",
+      "section": "sec_encoding_service_discovery",
+      "importance": 2,
+      "systems": ["Nginx", "HAProxy", "Istio", "Linkerd"]
+    },
+    {
+      "id": "service-mesh",
+      "name": "服务网格",
+      "en": "Service Mesh",
+      "aliases": [],
+      "def": "将进程内库或伴随边车代理的软件负载均衡器与服务发现结合起来的基础设施层。",
+      "detail": "在 Kubernetes 等高动态编排环境中广泛采用（如 Istio、Linkerd）。应用进程只需建立本机回环连接，服务间复杂的 TLS 加密证书管理、故障切换和实时调用链路可观测性指标全部由网格边车统一透明代理。",
+      "section": "sec_encoding_service_discovery",
+      "importance": 2,
+      "systems": ["Istio", "Linkerd", "Kubernetes"]
+    },
+    {
+      "id": "api-versioning",
+      "name": "API 版本管理",
+      "en": "API Versioning",
+      "aliases": [],
+      "def": "当跨组织或不受控客户端长期存在且发生破坏性变更时，标识并同时运行多版接口的约定。",
+      "detail": "业界没有唯一标准做法：RESTful API 常见在 URL 路径或 HTTP Accept 头中声明版本号；若服务靠 API 密钥区分具体外部调用方，也能直接在服务端后台绑定管理各客户端密钥对应的 API 版本。",
+      "section": "data-encoding-and-evolution-for-rpc",
+      "importance": 2,
+      "systems": ["REST API"]
+    },
+    {
+      "id": "workflow-engine",
+      "name": "工作流引擎",
+      "en": "Workflow Engine",
+      "aliases": [],
+      "def": "由编排器调度与执行器运行组成，负责协调跨多个服务的多步骤任务图的运行基础设施。",
+      "detail": "决定每项任务何时在何处执行、并行度及机器崩溃后的容错恢复。不同引擎侧重各异：Airflow/Dagster/Prefect 主攻 ETL 数据管道，Camunda/Orkes 擅长 BPMN 图形化流程，而 Temporal 和 Restate 提供跨服务的持久化执行。",
+      "section": "sec_encoding_dataflow_workflows",
+      "importance": 2,
+      "systems": ["Airflow", "Dagster", "Prefect", "Camunda", "Temporal", "Restate"]
+    },
+    {
+      "id": "durable-execution",
+      "name": "持久化执行",
+      "en": "Durable Execution",
+      "aliases": [],
+      "def": "通过将工作流的所有外部调用与状态变化记入持久日志，实现故障重放跳过已成功步骤的容错模型。",
+      "detail": "Temporal 和 Restate 借类似 WAL 的机制，在任务半途崩溃恢复重跑时直接重放历史成功的 RPC 结果，对外呈现近似恰好一次语义。代价是外部网关仍需幂等、代码必须严格确定性，且改写调用顺序易破坏在途工作流重放，升级需多版本并行隔离。",
+      "section": "durable-execution",
+      "importance": 3,
+      "systems": ["Temporal", "Restate"]
+    },
+    {
+      "id": "event-driven-architecture",
+      "name": "事件驱动架构",
+      "en": "Event-Driven Architecture",
+      "aliases": [],
+      "def": "进程间不靠直连等待应答的 RPC，而是经由中介异步收发事件或消息推进业务的数据流模式。",
+      "detail": "发送者把事件交给消息代理或分布式 actor 框架后通常不等消费完成即可继续执行（发完即忘）。它把发送者和接收者在空间、时间与逻辑上彻底解耦，天然支持一对多广播与故障缓冲重试。",
+      "section": "sec_encoding_dataflow_msg",
+      "importance": 3,
+      "systems": ["RabbitMQ", "Apache Kafka", "Akka", "Temporal"]
+    },
+    {
+      "id": "message-broker",
+      "name": "消息代理",
+      "en": "Message Broker",
+      "aliases": ["消息队列", "事件代理"],
+      "def": "在发送者与接收者之间暂存并异步投递字节消息的中介系统，提供缓冲、重投和扇出分发能力。",
+      "detail": "代表系统包括 RabbitMQ、ActiveMQ、NATS、Apache Kafka 及 Kinesis/PubSub 等云服务。常按点对点队列或广播主题分发，通常不限制数据格式，生产实践多用 Protobuf 或 Avro 搭配模式注册表及 AsyncAPI 约束，并同样注意消费者转发布时保留未知字段。",
+      "section": "message-brokers",
+      "importance": 3,
+      "systems": ["RabbitMQ", "ActiveMQ", "NATS", "Apache Kafka", "Amazon Kinesis"]
+    },
+    {
+      "id": "actor-model",
+      "name": "Actor 模型",
+      "en": "Actor Model",
+      "aliases": [],
+      "def": "将逻辑和私有状态封装进独立 actor、每次只处理一条异步消息来规避锁和竞态的并发模型。",
+      "detail": "每个 actor 通常对应一个业务实体或客户端，状态不共享，只通过互发异步消息通信，且从模型定义上就不承诺消息绝对不丢。由于免除了多线程并发访问共享内存，框架能独立调度每个 actor。",
+      "section": "distributed-actor-frameworks",
+      "importance": 2,
+      "systems": ["Akka", "Orleans", "Erlang/OTP"]
+    },
+    {
+      "id": "distributed-actor-framework",
+      "name": "分布式 Actor 框架",
+      "en": "Distributed Actor Framework",
+      "aliases": [],
+      "def": "把单机 actor 并发模型与跨节点字节编码通信集为一体以透明扩展到多台机器的运行框架。",
+      "detail": "代表系统有 Akka、Microsoft Orleans 和 Erlang/OTP。节点间通信透明借助编码与网络传消息，因其模型本来就假定本机消息也可能会丢，位置透明性比 RPC 契合得多；集群滚动升级时同样须对跨节点消息保持双向兼容。",
+      "section": "distributed-actor-frameworks",
+      "importance": 2,
+      "systems": ["Akka", "Microsoft Orleans", "Erlang/OTP"]
+    }
+  ],
+  "relations": [
+    { "from": "rolling-upgrade", "to": "evolvability", "type": "enables", "label": "免停机小步快跑发布让系统更易修改演化" },
+    { "from": "rolling-upgrade", "to": "backward-compatibility", "type": "uses", "label": "滚动期间新节点必须能读懂旧节点写入的数据" },
+    { "from": "rolling-upgrade", "to": "forward-compatibility", "type": "uses", "label": "未升级的旧节点必须能容忍新节点写入的格式" },
+    { "from": "unknown-field-preservation", "to": "forward-compatibility", "type": "part-of", "label": "旧代码改写后存回时不得丢掉不认识的新字段" },
+    { "from": "zero-copy-format", "to": "encoding", "type": "contrasts", "label": "盘网与内存同一布局跳过显式编解码转换" },
+    { "from": "language-specific-encoding", "to": "encoding", "type": "is-a", "label": "绑定单语言的对象序列化，既缺兼容又藏 RCE 漏洞" },
+    { "from": "json", "to": "encoding", "type": "is-a", "label": "跨语言跨组织广泛采用的文本编码格式" },
+    { "from": "json-schema", "to": "json", "type": "uses", "label": "在缺乏内建类型的 JSON 上补充格式和范围校验" },
+    { "from": "binary-json-encoding", "to": "json", "type": "uses", "label": "沿用无外部模式模型导致字段名仍要编进字节流" },
+    { "from": "protocol-buffers", "to": "encoding", "type": "is-a", "label": "借助数字标签和模式生成代码的紧凑二进制编码" },
+    { "from": "avro", "to": "encoding", "type": "is-a", "label": "去标签化并靠读写双模式对齐的极简二进制编码" },
+    { "from": "protocol-buffers", "to": "avro", "type": "contrasts", "label": "数字字段标签对比无标签号配对读写模式名" },
+    { "from": "protocol-buffers", "to": "interface-definition-language", "type": "uses", "label": "借简洁 IDL 定义字段类型并生成各语言类" },
+    { "from": "field-tag", "to": "protocol-buffers", "type": "part-of", "label": "代替字段名写入字节流且绝不可改或复用" },
+    { "from": "varint", "to": "protocol-buffers", "type": "part-of", "label": "把小数值压缩成少字节以进一步削减编码体积" },
+    { "from": "field-tag", "to": "schema-evolution", "type": "enables", "label": "借助标签加类型跳过未知字段实现向前向后兼容" },
+    { "from": "writer-schema", "to": "avro", "type": "part-of", "label": "编码时刻所用模式，是正确解析无标签字节流的钥匙" },
+    { "from": "reader-schema", "to": "avro", "type": "part-of", "label": "读代码期望的模式，可与写入者模式按名配对演进" },
+    { "from": "union-type", "to": "avro", "type": "part-of", "label": "强制把允许空值或多种类型显式写入模式约束" },
+    { "from": "object-container-file", "to": "writer-schema", "type": "uses", "label": "在大文件头部写一次写入者模式供百万记录共享" },
+    { "from": "schema-registry", "to": "schema-evolution", "type": "enables", "label": "管理历史模式版本并在部署前验证双向兼容性" },
+    { "from": "schema-registry", "to": "writer-schema", "type": "solves", "label": "靠记录头版本号索引查找对应的写入者模式" },
+    { "from": "schema-evolution", "to": "schema-on-read", "type": "related", "label": "强模式演化获得媲美无模式库的灵活性与更强护栏" },
+    { "from": "dataflow-through-databases", "to": "backward-compatibility", "type": "uses", "label": "写库相当于给未来的自己发消息必须向后兼容" },
+    { "from": "dataflow-through-databases", "to": "forward-compatibility", "type": "uses", "label": "多版本实例并存时旧代码会读到新代码写的数据" },
+    { "from": "data-outlives-code", "to": "schema-migration", "type": "causes", "label": "历史数据量大难全盘重写催生免重写的模式演化" },
+    { "from": "data-outlives-code", "to": "column-oriented-storage", "type": "related", "label": "快照归档借复制契机统一转为最新模式列式格式" },
+    { "from": "web-service", "to": "microservices", "type": "enables", "label": "用基于 HTTP 的专用 API 支撑服务独立发布演化" },
+    { "from": "rest", "to": "web-service", "type": "is-a", "label": "基于 HTTP 原则并用 URL 标识资源的服务设计哲学" },
+    { "from": "openapi", "to": "rest", "type": "uses", "label": "借 JSON/YAML 加 JSON 模式规范化记录 REST API" },
+    { "from": "grpc", "to": "rpc", "type": "implements", "label": "基于 Protobuf IDL 生成多语言客户端和服务端骨架" },
+    { "from": "grpc", "to": "protocol-buffers", "type": "uses", "label": "直接继承 Protobuf 的编码效率与标签演进规则" },
+    { "from": "rpc", "to": "location-transparency", "type": "uses", "label": "试图把跨网络调用包装成与本地函数调用无异" },
+    { "from": "rpc", "to": "timeout", "type": "causes", "label": "网络失联后只能超时返回且无法确定对方是否已执行" },
+    { "from": "rpc", "to": "idempotence", "type": "uses", "label": "重发超时或丢应答的请求必须靠幂等去重" },
+    { "from": "rest", "to": "rpc", "type": "contrasts", "label": "坦然面向网络资源传输对比伪装本地函数调用" },
+    { "from": "service-discovery", "to": "load-balancing", "type": "enables", "label": "实时维护可用服务实例与元数据支撑智能路由" },
+    { "from": "service-mesh", "to": "service-discovery", "type": "uses", "label": "把发现与边车代理负载均衡融合进基础设施层" },
+    { "from": "api-versioning", "to": "rest", "type": "solves", "label": "跨组织难强迫升级时靠 URL 或请求头并存多版接口" },
+    { "from": "durable-execution", "to": "workflow-engine", "type": "is-a", "label": "在服务架构里借持久日志重放提供跨步骤容错的引擎" },
+    { "from": "durable-execution", "to": "write-ahead-log", "type": "uses", "label": "将每次 RPC 调用结果落入持久日志以便故障重放" },
+    { "from": "durable-execution", "to": "exactly-once", "type": "enables", "label": "重跑任务时跳过已成功步骤对外呈现恰好一次效果" },
+    { "from": "durable-execution", "to": "determinism", "type": "uses", "label": "工作流代码必须确定性重放且变更需做版本隔离" },
+    { "from": "message-broker", "to": "event-driven-architecture", "type": "enables", "label": "充当异步缓冲与分发中心在逻辑和可用性上解耦收发" },
+    { "from": "message-broker", "to": "service-discovery", "type": "contrasts", "label": "发消息给代理免除直连寻找下游消费者 IP" },
+    { "from": "message-broker", "to": "schema-registry", "type": "uses", "label": "用注册表集中约束无固定数据模型的消息字节载荷" },
+    { "from": "message-broker", "to": "event-sourcing", "type": "enables", "label": "支持无限保留消息日志的代理可作为事件溯源底座" },
+    { "from": "distributed-actor-framework", "to": "actor-model", "type": "uses", "label": "把单机基于消息并发的 actor 透明扩展到多节点" },
+    { "from": "distributed-actor-framework", "to": "location-transparency", "type": "implements", "label": "因 actor 天生允许消息丢失故比 RPC 更适应跨机位置透明" }
+  ],
+  "comparisons": [
+    {
+      "title": "五种主要数据编码格式对比",
+      "section": "sec_encoding_schemas",
+      "headers": ["编码格式", "字段识别方式", "例 5-2 体积", "模式与演化能力", "主要短板"],
+      "rows": [
+        ["语言内置（pickle / Java Serializable / Kryo）", "绑定具体语言类的内存布局与名称", "通常较大", "事后补丁，极缺双向兼容支持", "锁死单一语言、性能差、易致任意类反序列化 RCE 漏洞"],
+        ["文本格式（JSON / XML / CSV）", "每条记录带完整文本字段名（CSV 靠列序）", "81 字节（去空白 JSON）", "无强制模式，也可配复杂的 JSON/XML 模式", "大整数在 JS 下精度丢失、无原生二进制串（Base64 膨胀 33%）"],
+        ["二进制 JSON（MessagePack / BSON / CBOR）", "每条记录依然写入完整字段名字节串", "66 字节（MessagePack）", "沿用无外部模式特性，仅少量扩充类型", "省空间幅度有限，却失去了文本可读性"],
+        ["Protocol Buffers / Thrift", "靠紧凑的数字字段标签号（1, 2, 3...）", "33 字节", "加新标签、删标 reserved 即可稳定双向兼容", "标签号绝不能改或复用，不太适合动态生成模式"],
+        ["Apache Avro", "字节流无标识，解码按字段名对齐双模式", "32 字节", "增删带默认值字段双向兼容，擅长动态模式", "解码时必须同时获取精确对应的写入者模式"]
+      ]
+    },
+    {
+      "title": "Protocol Buffers vs Apache Avro 模式演化机制",
+      "section": "dynamically-generated-schemas",
+      "headers": ["对比维度", "Protocol Buffers", "Apache Avro"],
+      "rows": [
+        ["模式语言", "自研简洁 IDL（.proto）", "同时提供可读 Avro IDL 与机器友好的 JSON 模式"],
+        ["编码流内元数据", "带有数字标签号及类型/长度注解", "纯字段值依次拼接，没有任何字段名、标签或类型标识"],
+        ["识别与对齐依据", "按记录里的数字标签号匹配字段", "同时读取写入者模式与读取者模式，按字段名自动对齐"],
+        ["兼容变更底线", "字段名随便改；标签号永不能改且删后须标 reserved", "只能增删带默认值的字段；空值须显式写进 union 类型"],
+        ["动态模式生成", "难自动化且须严防误复用旧标签号", "直接从数据库表列名生成新 JSON 模式，天然适配导出"]
+      ]
+    },
+    {
+      "title": "本地函数调用 vs 网络请求（RPC）",
+      "section": "sec_problems_with_rpc",
+      "headers": ["比较维度", "本地进程内函数调用", "远程网络请求（RPC / REST）"],
+      "rows": [
+        ["失败与可预测性", "成败仅取决于本地入参，高度可预测", "可能因网络丢包或对端过载失败，外部不可控"],
+        ["超时悬案", "只返回结果、抛异常或死循环永不返回", "多出“超时无结果”：无法得知对方到底执行了没有"],
+        ["重试风险", "不存在因响应丢包引发的重复执行问题", "响应丢包后重试会造成重复扣款，必须靠幂等机制兜底"],
+        ["延迟表现", "每次执行时间高度接近且极短", "慢得多且剧烈波动，平时不到 1 毫秒，拥塞时可高达数秒"],
+        ["参数与类型", "直接高效传递本地内存指针，单语言无须转换", "全部参数必须拷贝编码为字节，且跨语言（如 JS 遇大整数）难映射"]
+      ],
+      "note": "正因为网络请求根本无法抹去这些特征，强求伪装本地函数调用的 RPC 位置透明性并不明智；反倒是本身允许丢消息的 actor 模型更适合位置透明。"
+    },
+    {
+      "title": "四种进程间数据流对比",
+      "section": "summary",
+      "headers": ["数据流场景", "编码方", "解码方", "演进与兼容侧重点"],
+      "rows": [
+        ["经由数据库", "写库的进程", "读库的进程（含未来自己和并行旧节点）", "必须双向兼容，旧节点改写回库须保留未知字段；数据比代码长寿"],
+        ["经由 REST / RPC 服务", "客户端编请求、服务端编响应", "服务端解请求、客户端解响应", "可先升级服务端：请求向后兼容、响应向前兼容；跨组织常并存多版 API"],
+        ["持久化执行工作流", "框架将入参及 RPC 返回写入 WAL", "故障恢复时重放历史日志喂回执行器", "外部服务需幂等，代码必须确定性，升级严禁修改在途工作流调用顺序"],
+        ["消息代理 / 分布式 Actor", "发送事件的节点", "接收消息的订阅者或目标 Actor", "在时间和逻辑上解耦收发，常用模式注册表约束载荷，转发布仍需保未知字段"]
+      ]
+    }
+  ],
+  "pitfalls": [
+    {
+      "myth": "只要旧版代码在解码新版数据时会安静跳过不认识的新字段，向前兼容就万事大吉了。",
+      "truth": "跳过只解决了一半。如果旧应用把记录读进内存后修改其他字段并原样重新编码写回数据库（或转发消息到下游主题），却没有显式保留未知字段的原始字节，新版加进去的新字段就会被彻底抹除（如图 5-1）。",
+      "section": "field-tags-and-schema-evolution"
+    },
+    {
+      "myth": "把文本 JSON 换成 MessagePack、BSON 这类二进制编码格式，体积就能像 Protobuf 一样缩减一半以上。",
+      "truth": "二进制 JSON 并没有脱离无模式的文本数据模型，依然必须把 `userName`、`favoriteNumber` 等全部字段名字节串反复编进每条记录。示例 5-2 实测去空白 JSON 是 81 字节，MessagePack 还有 66 字节，远不如 Protobuf 的 33 字节和 Avro 的 32 字节。",
+      "section": "binary-encoding"
+    },
+    {
+      "myth": "JSON 能清楚区分数字和带引号的字符串，所以直接用 JSON 传数据库 64 位整数主键完全没问题。",
+      "truth": "JSON 只分字符串和数值，却不区分整数和浮点数也不限定精度。像 JavaScript 这类用 IEEE 754 双精度浮点解析 JSON 数值的语言，一旦遇到大于 2⁵³ 的整数就会丢失精度，所以 X（Twitter）的 JSON API 不得不同时返回数字和十进制字符串两种形式。",
+      "section": "sec_encoding_json"
+    },
+    {
+      "myth": "在 Protocol Buffers 模式文件里重命名一个字段会破坏现有二进制数据，必须小心避免。",
+      "truth": "恰恰相反。Protobuf 编码字节流中压根不存字段名称，只存放数字字段标签号。所以字段名可以随时放心修改以改善可读性，真正绝对不能修改、且在字段删除后必须标为 reserved 永久封存的是数字标签号。",
+      "section": "field-tags-and-schema-evolution"
+    },
+    {
+      "myth": "只要把代码放进 Temporal 这样提供“恰好一次语义”的持久化执行引擎里，写代码就可以像单机函数一样随心所欲。",
+      "truth": "持久化执行依然有三道硬约束：对接的第三方外部网关仍必须支持幂等 API 并传唯一 ID；工作流内代码必须绝对确定性（不能用原生系统时间或随机数）；重放依赖按序匹配历史调用记录，直接修改调用顺序会让在途实例进入未定义行为。",
+      "section": "durable-execution"
+    },
+    {
+      "myth": "只要通过 RPC 框架把远程服务封装成本地接口调用（位置透明性），开发者就能像调用普通函数一样对待网络请求。",
+      "truth": "网络请求面临丢包、超时不知对方是否执行、重试非幂等危险、高波动延迟以及跨语言参数转换，本质上无法被伪装成可预测的本地指针调用。只有在本身就不保证消息必达的 actor 模型中，位置透明性才能自然成立。",
+      "section": "sec_problems_with_rpc"
+    },
+    {
+      "myth": "微服务滚动升级几分钟就全切完了，所以老版本的数据格式很快就能清理退出历史舞台。",
+      "truth": "代码跑得快，但数据比代码更长寿：五年前按老模式编码落盘的数据只要没重写，就依然躺在数据库里；而面向用户设备或外部合作方的 API 更是没法强迫客户端立即升级，旧格式兼容往往需要维持数年甚至永久。",
+      "section": "different-values-written-at-different-times"
+    }
+  ],
+  "quiz": [
+    {
+      "q": "上线一个给用户资料增加 `bio` 字段的新版本服务（v2），在滚动升级期间，某台还没升级的 v1 实例从数据库读出一条 v2 用户刚新建的带 `bio` 的记录，把用户的昵称改完后写回数据库。随后用户发现自己刚写的个人简介凭空消失了。问题出在哪一环？",
+      "options": [
+        "v1 应用违背了向后兼容，无法解码 v2 写入的字符串格式",
+        "滚动升级期间允许同时运行两个版本代码本身就是反模式",
+        "数据库默认采用写时模式，自动删掉了所有超出旧表定义的列",
+        "v1 代码虽然成功跳过了未知字段完成读取，但在转成模型对象并重新编码写回时没有保留未知字段"
+      ],
+      "answer": 3,
+      "explain": "这正是图 5-1 展示的经典向前兼容陷阱：旧版代码只做到“忽略”未知字段还不够，如果在内存中把它解成一个只含已知字段的强类型模型对象后再重新编码覆盖写回，未识别的 `bio` 字段就会被丢掉。正确做法是保留未知字段并随修改一并写回。",
+      "section": "field-tags-and-schema-evolution"
+    },
+    {
+      "q": "团队想把内部微服务之间的对象缓存直接改用语言自带序列化，Python 服务用 `pickle` 写进共享存储。结果后接入的 Go 服务根本读不了，连安全审计也亮起了红灯。安全团队重点警告的是 `pickle` 这类内置编码的哪项固有风险？",
+      "options": [
+        "它不支持大于 2⁵³ 的 64 位整数，会被 JavaScript 截断",
+        "它会把每个字段名用 UTF-8 重复写一遍，导致存储空间爆炸",
+        "解码器为还原原对象类型必须允许实例化任意类，攻击者喂入恶意字节流即可触发远程任意代码执行",
+        "它强迫每个对象必须配置数字字段标签，造成数据库迁移困难"
+      ],
+      "answer": 2,
+      "explain": "语言内置编码（Java Serializable、Python pickle 等）为了自动恢复任意类型对象，解码过程必须能够实例化任意类。一旦攻击者能把篡改的字节序列送进解码入口，就能借此构造恶意对象链并执行任意代码。这也是除了临时本地用途之外应避免使用内置编码的重要原因。",
+      "section": "id96"
+    },
+    {
+      "q": "某社交平台的 Web 后端用 JSON API 向浏览器的前端代码返回帖子数据，每条帖子的主键 ID 是雪花算法生成的 64 位大整数（远超 2⁵³）。测试时发现网页点击某篇帖子跳到了错误页面。最稳妥的兼容解法是什么？",
+      "options": [
+        "在 JSON 模式中把该字段配置为 `additionalProperties: false`",
+        "将 JSON 转码为 MessagePack 后直接下发给浏览器的 `JSON.parse()`",
+        "在 JSON 响应中同时以 JSON 数值和十进制字符串两种格式提供这个 64 位 ID（如 X 的做法）",
+        "改用 CSV 返回列表，因为 CSV 能靠自带类型前缀精确标识 64 位整数"
+      ],
+      "answer": 2,
+      "explain": "JSON 不区分整数与浮点数，而浏览器 JavaScript 统一使用 IEEE 754 双精度浮点数解析数值，超过 2⁵³ 便会出现精度损失。X（Twitter）的实践是在 JSON 里同时附上数值型和十进制字符串型 ID 供 JS 安全读取。CSV 既不支持嵌套也不带内建数字/字符串类型区分，MessagePack 也不是 `JSON.parse()` 的输入。",
+      "section": "sec_encoding_json"
+    },
+    {
+      "q": "为了减少内部消息体积，工程师建议把 81 字节的无空白 JSON 文档换成 MessagePack。压测发现体积只降到了 66 字节，远低于预期；而改用 Protocol Buffers 和 Avro 后分别降到了 33 字节和 32 字节。为什么 MessagePack 省不下来太多？",
+      "options": [
+        "MessagePack 没有外部模式，依然必须把每个对象的全部字段名字符串写进编码字节里",
+        "MessagePack 为了防止丢未知字段，给每个字段附带了三份冗余副本",
+        "MessagePack 强制把所有数字用 Base64 文本重新编码了一遍",
+        "因为 MessagePack 只支持把数组编码为 XML 标签"
+      ],
+      "answer": 0,
+      "explain": "MessagePack、BSON 等 JSON 二进制变体虽紧凑表示了类型与长度，但沿用了 JSON 不带外部模式的模型，于是 `userName` 等全部字段名字节还得老老实实出现在每条记录中。而 Protobuf 用 1 字节数字标签代替长字段名，Avro 甚至连标签也省去只拼出纯值，体积瞬间腰斩。",
+      "section": "binary-encoding"
+    },
+    {
+      "q": "你在维护一份广泛使用的 `.proto` 模式文件：`message Order { string customer_name = 1; int32 price = 2; string coupon_code = 3; }`。产品要求把 `customer_name` 改名为 `buyer_name`，删掉不再用的 `coupon_code`，并新增一个 `int64 discount = 4;`。以下哪种改法能确保线上所有新旧服务完全兼容？",
+      "options": [
+        "把 `buyer_name` 的标签改为 4，同时把新增的 `discount` 复用闲置出来的标签 3",
+        "直接用 `buyer_name = 1` 改名，删掉 `coupon_code` 并把标签号 `3` 标记为 `reserved` 永不再用，新增 `discount = 4`",
+        "在 `.proto` 里把 `price = 2` 直接改成 `int64`，旧代码就能零损耗接收任意大金额",
+        "绝对不能改 `customer_name` 的名字，因为 Protobuf 二进制编码里靠字段名字对齐"
+      ],
+      "answer": 1,
+      "explain": "Protobuf 字节流只认数字标签不认字段名，因此可以放心把 `customer_name` 改名为 `buyer_name`，但绝对不能更改已有字段的标签号；删除 `coupon_code` 后还必须把标签 `3` 设为 `reserved`，防止日后新字段误用导致旧数据错乱；此外把 32 位整型直接放宽到 64 位会导致旧代码在大于 32 位的值上静默截断。",
+      "section": "field-tags-and-schema-evolution"
+    },
+    {
+      "q": "如果把一笔 32 字节的 Avro 二进制记录交给一个手头只有最新版读取者模式、却拿不到写入时所用写入者模式的消费者程序，会发生什么？",
+      "options": [
+        "Avro 解析器会自动读取数据流开头的数字字段标签号并跳过未知字节",
+        "只要读取者模式声明了 `alias`，就能不依赖写入者模式直接反推出每列偏移量",
+        "Avro 默认会回退成 JSON 文本模式进行逐行启发式解析",
+        "无法正确解码，因为 Avro 字节流里没有任何字段或类型标识，必须借助与编码时完全一致的写入者模式按顺序读取"
+      ],
+      "answer": 3,
+      "explain": "Avro 最紧凑（32 字节）的代价就是字节流本身没有任何自描述信息，只是按写入者模式字段顺序依次拼接的值。解析器手里必须同时拥有与编码时一模一样的写入者模式（来自文件头、记录前缀版本号或连接协商）以及当前代码的读取者模式，才能完成配对转换。",
+      "section": "the-writers-schema-and-the-readers-schema"
+    },
+    {
+      "q": "数据平台要每天定时把关系数据库里数十张随时可能在业务侧加列、减列的表，全量转储成高紧凑的二进制文件写进数据湖。相比 Protocol Buffers，为什么工程团队更偏爱使用 Apache Avro 做这个动态转储管道？",
+      "options": [
+        "因为 Avro 不需要分配和维护永不复用的数字字段标签，只需每次直接从数据库列名动态生成 JSON 模式导出，按字段名即可和旧读取者对接",
+        "因为 Avro 支持用正则表达式验证每个表字段，不需要额外的模式注册表",
+        "因为 Avro 会自动改写原关系数据库的表结构并跳过外键约束",
+        "因为 Protocol Buffers 无法表达包含字符串的表格记录"
+      ],
+      "answer": 0,
+      "explain": "若用 Protobuf 给动态变化的关系表自动生成模式，生成器必须记住历史上所有用过和删掉的列标签映射，绝不能复用旧标签号；而 Avro 完全没有标签号概念，直接按关系表列名生成等价 JSON 模式写进对象容器文件头即可，升级读取者时靠字段名自然对齐。",
+      "section": "dynamically-generated-schemas"
+    },
+    {
+      "q": "在 Avro 模式演化中，如果想保持既向后兼容又向前兼容（新旧版本互相读得通），新增字段或删除字段时必须满足什么严格条件？",
+      "options": [
+        "新加的字段只能是整型，删除的字段只能是字符串",
+        "只需把新字段的标签号排在旧字段之前，不必设任何默认值",
+        "被添加或被删除的字段在模式中必须声明默认值；若要允许取 `null`，也必须在联合类型中显式列出 `null` 分支",
+        "必须同时改掉旧字段名称并用 `alias` 指向原本的名字"
+      ],
+      "answer": 2,
+      "explain": "Avro 兼容规则要求：新读取者读不到旧数据里的新增字段时靠默认值补全，旧读取者读不到新数据已删字段时同样靠旧模式里的默认值补全，因此增删无默认值字段都会打破一侧兼容。此外 Avro 默认不允许字段为 null，必须用联合类型（如 `union { null, long }`）并设置默认值 `null`。改名设 alias 则只向后不向前兼容。",
+      "section": "schema-evolution-rules"
+    },
+    {
+      "q": "某大型关系表积累了 5 年的历史用户数据，现在要把单一的 `full_name` 字段拆分成 `first_name` 和 `last_name` 并保证不停机滚动升级期间双向兼容。关于关系库模式变更，以下哪项认知最准确？",
+      "options": [
+        "加一个默认 `null` 的新列通常不必立刻重写磁盘上的旧行，但把单值拆成多列或跨表搬迁往往仍需应用层重写数据，且迁移期间维护双向兼容难度很大",
+        "只要用数据库自带的 `ALTER TABLE` 拆列，五年前写入的旧记录会在 1 毫秒内无锁完成物理格式重构",
+        "因为服务端应用几分钟就能升级完毕，数据库里的数据寿命其实比代码短得多",
+        "这种复杂迁移只需把全部旧数据删掉，再要求所有用户重新注册即可"
+      ],
+      "answer": 0,
+      "explain": "数据比代码更长寿，大数据集全表重写迁移代价很高。多数关系库支持新增默认 `null` 的列而不改写旧数据（读旧行时现场补 null），但诸如把单值属性拆分成多值或把数据挪到另一张表的复杂重构仍须应用层重写，如何在重写过程中兼顾向前向后兼容至今仍是难题。",
+      "section": "different-values-written-at-different-times"
+    },
+    {
+      "q": "设计一套 RPC 框架时，有架构师主张：“我们把远程下单接口封装成普通本地方法调用 `orderService.placeOrder(cart)`，调用方完全不用关心网络。”结合网络请求与本地调用的差异，以下哪项批评最精准？",
+      "options": [
+        "网络请求永远只支持传 JSON，没法把 `cart` 对象编码成字节",
+        "RPC 调用不能跨越编程语言，客户端和服务端必须使用同一种语言",
+        "本地函数调用每次都会发生 100 次上下文切换，因此延迟比跨机房网络请求更不可控",
+        "网络请求可能发生结果未知的超时、丢包后重试如果不幂等会重复下单，而且耗时可能从毫秒飙升到数秒，强行位置透明会掩盖这些本质风险"
+      ],
+      "answer": 3,
+      "explain": "位置透明性最大的陷阱在于把不可靠、高波动的网络伪装成可预测的本地函数调用：本地调用不会返回“不确定到底成没成”的超时，也不存在响应丢失重试导致的重复执行（需依赖幂等性），更不会有从亚毫秒突然跳到数秒的延迟波动，且大型或可变参数无法靠传内存指针搞定。",
+      "section": "sec_problems_with_rpc"
+    },
+    {
+      "q": "在一个基于 Kubernetes 部署且实例每秒都在扩缩容的微服务集群里，团队原本依赖 DNS 轮询做服务发现，结果扩缩容时总是出现大量请求连到早已销毁的旧 IP 上报错，还想省掉每个业务服务单独折腾 TLS 证书的麻烦。哪种演进路线最契合？",
+      "options": [
+        "把 DNS 缓存时间改成 7 天，让客户端永久记住第一天分配到的 IP",
+        "改用硬件负载均衡器直接连进每个开发者的本地笔记本",
+        "引入集中式服务发现系统或基于边车代理的服务网格（如 Istio、Linkerd），由边车接管动态端点路由、mTLS 加密与调用观测",
+        "把所有微服务合并进同一个单进程语言内置序列化文件中"
+      ],
+      "answer": 2,
+      "explain": "DNS 允许传播滞后和客户端缓存，在实例频繁变更的环境很容易把流量打到失效 IP。服务发现系统靠注册中心加心跳实时维护健康端点，而服务网格把负载均衡与发现下沉到本机边车容器，还能由边车统一接管服务间的 TLS 加密和调用追踪。",
+      "section": "sec_encoding_service_discovery"
+    },
+    {
+      "q": "跨团队或面向外部开发者的 RESTful / gRPC 服务接口通常如何制定升级顺序和兼容性要求？如果某次改动实在无法兼容旧客户端，常怎么处理？",
+      "options": [
+        "通常合理假设先升全部服务端再升客户端，因此请求只需向后兼容、响应只需向前兼容；跨组织难强迫升级时常在 URL、Accept 头或按 API 密钥同时维护多个版本",
+        "通常先升所有客户端再升服务端，因此请求须向前兼容、响应须向后兼容；破兼容时直接强迫全网第三方停机升级",
+        "只要用 OpenAPI 生成过一次文档，就永远不需要版本管理也绝不会出现破坏性改动",
+        "REST 接口只允许返回 XML，不能增加任何可选请求参数或新响应字段"
+      ],
+      "answer": 0,
+      "explain": "服务架构与数据库不同，可以先部署升级所有服务器再渐进升级客户端，于是新服务器要能读懂老请求（请求向后兼容），老客户端要能忽略新响应字段（响应向前兼容）。但跨组织边界服务方无法控制外部客户端，破坏兼容性时往往只能在服务端多版本并存。",
+      "section": "data-encoding-and-evolution-for-rpc"
+    },
+    {
+      "q": "你用 Temporal 编写了一个支付工作流：先查欺诈，再调第三方银行网关扣款，然后入账。为了修复小 bug，你顺手在 `PaymentWorkflow` 里把原本放在第二步的发邮件通知挪到了扣款之前，直接覆盖部署后，正在运行的老工作流重放时直接报错。这是为什么？",
+      "options": [
+        "持久化执行框架只能用于 ETL 数据批处理，不能调用任何网络 RPC",
+        "Temporal 的持久日志是按执行顺序记录每次活动调用结果的，重放时要求按相同顺序发起相同调用；调整顺序或掺入非确定性时钟会破坏重放一致性，应分版本部署新工作流",
+        "因为 Temporal 没有预写式日志（WAL），一重启就必须重新从头真实扣款一遍",
+        "因为 Python 不支持用 `async def` 编写确定性重放代码"
+      ],
+      "answer": 1,
+      "explain": "持久化执行（如 Temporal、Restate）靠按顺序把每步活动与 RPC 结果写进 WAL 来实现故障恢复后跳过已成功步骤，从而对外获得近似恰好一次语义。但这要求重放代码完全确定性且调用顺序严格吻合，贸然修改在途工作流代码的调用顺序会导致未定义行为，必须隔离部署新旧工作流版本。",
+      "section": "durable-execution"
+    },
+    {
+      "q": "相比直接让订单服务发起同步 RPC 调用下游库存、积分、风控三个服务，引入 Kafka 或 RabbitMQ 这类消息代理来做事件驱动通信有什么优势？为什么说位置透明性在分布式 actor 框架里比在 RPC 里更自然？",
+      "options": [
+        "消息代理强迫发送者同步等待所有下游返回后才继续，且 actor 模型能靠全局线程锁保证 100% 不丢消息",
+        "消息代理能缓冲削峰、自动重投、省掉发送方服务发现并把一条事件扇出给多个下游；而 actor 模型本身从单机起就假定消息可能会丢，因此透明扩成跨机编码通信时语义没有根本断层",
+        "因为消息代理只能用于 Java 同构系统，而分布式 actor 只能运行在单一物理机内存中",
+        "因为消息代理会自动把所有消息转成 Parquet 列式格式，从而消除向后兼容需求"
+      ],
+      "answer": 1,
+      "explain": "消息代理在时间、空间和逻辑上解耦收发方，支持重投、缓冲、无服务发现和一对多订阅扇出。而在 Akka/Orleans/Erlang 等 actor 模型里，哪怕同一进程内的局部消息也从不保证必达，这使它跨节点走网络编解码传递时只需承担延迟差异，不像 RPC 那样拿可靠本地调用去硬装不可靠网络。",
+      "section": "distributed-actor-frameworks"
+    }
+  ],
+  "flashcards": [
+    {
+      "front": "向后兼容和向前兼容分别是什么意思，哪个通常更难做？",
+      "back": "向后兼容指新代码能读旧代码写的数据；向前兼容指旧代码能读新代码写的数据。向前兼容更难，因为旧代码写就时并不知道未来会多出什么新字段。",
+      "section": "field-tags-and-schema-evolution"
+    },
+    {
+      "front": "向前兼容中著名的“丢未知字段”陷阱是怎么发生的？",
+      "back": "旧代码虽能忽略未知新字段并解码记录，但如果它修改了别的字段后重新编码写回库（或转发新主题），没有显式保留未知字段就会把新版刚写入的数据删掉。",
+      "section": "field-tags-and-schema-evolution"
+    },
+    {
+      "front": "为什么应当避免使用语言内置编码（如 Java Serializable 或 Python pickle）长期存数据？",
+      "back": "锁死单一编程语言、忽视版本演化兼容、编解码性能差且臃肿，且解码需允许实例化任意类而极易引发远程任意代码执行漏洞。",
+      "section": "id96"
+    },
+    {
+      "front": "JSON 在传输 64 位整数主键和二进制字节数据时分别有哪些坑？",
+      "back": "JSON 不区分整数和浮点数，大于 2⁵³ 的整数在 JS 双精度浮点下失真（需额外附十进制字符串）；不支持原始二进制，借 Base64 编码会让体积膨胀 33%。",
+      "section": "sec_encoding_json"
+    },
+    {
+      "front": "JSON 模式的“开放内容模型”和“封闭内容模型”有什么区别？",
+      "back": "开放内容模型（`additionalProperties: true`，默认）允许出现模式未定义的任意字段；封闭内容模型则严格拒绝一切未显式声明的字段。",
+      "section": "json-schema"
+    },
+    {
+      "front": "为什么 MessagePack 这类二进制 JSON 在例 5-2 里只能把 81 字节缩到 66 字节？",
+      "back": "因为它们沿用了 JSON 不依赖外部模式的模型，编码后的字节流里依然必须把所有对象的完整字段名字符串（如 `userName`）逐个写进去。",
+      "section": "binary-encoding"
+    },
+    {
+      "front": "Protocol Buffers 用什么替代字段名写进二进制编码，演化时有哪些铁律？",
+      "back": "用模式里分配的数字字段标签号（如 1、2、3），外加类型注解和变长整数。字段名可随便改，标签号绝不能改，删掉字段后的标签号必须标为 `reserved` 永不复用。",
+      "section": "field-tags-and-schema-evolution"
+    },
+    {
+      "front": "为什么 Avro 字节流只有 32 字节这么紧凑，解码时却必须同时有两个模式？",
+      "back": "Avro 字节流里没有字段名、标签号或任何类型注解，只依次拼出各个值。因此必须拿到编码时的写入者模式与当前的读取者模式，按字段名配对转换。",
+      "section": "the-writers-schema-and-the-readers-schema"
+    },
+    {
+      "front": "Avro 中保持向后与向前双向兼容的基本演化规则是什么？",
+      "back": "只能添加或删除声明了默认值的字段；要允许字段取 `null` 必须显式写成联合类型（如 `union { null, long }`）。给字段改名设别名只向后不向前兼容。",
+      "section": "schema-evolution-rules"
+    },
+    {
+      "front": "Avro 读取方在三种典型使用场景下各如何获取写入者模式？",
+      "back": "存大量同构记录的大文件（对象容器文件）只在开头写一次；逐条写库在记录头部放版本号并查模式注册表；双向网络连接则在建立连接时协商模式版本。",
+      "section": "but-what-is-the-writers-schema"
+    },
+    {
+      "front": "为什么 Avro 比 Protocol Buffers 更适合用于数据库导出这类动态生成模式的场景？",
+      "back": "Avro 模式没有数字标签号，每次数据库表增删列直接按列名重新生成 JSON 模式导出即可，不必担心像 Protobuf 那样自动生成器误复用过往标签号。",
+      "section": "dynamically-generated-schemas"
+    },
+    {
+      "front": "什么是“数据比代码更长寿”，它对数据库演化意味着什么？",
+      "back": "代码几分钟就能滚动换新，但几年前落盘的数据没有主动迁移就会以老编码长期留在库里，且大表全盘重写代价极高，因而需要长期兼容多种历史模式的演化能力。",
+      "section": "different-values-written-at-different-times"
+    },
+    {
+      "front": "列举网络请求（RPC）与本地函数调用最关键的四个本质区别。",
+      "back": "网络调用会遭遇不知是否已成功的超时、丢应答重试需靠幂等防重复执行、耗时从亚毫秒剧烈波动至数秒，且参数不能传指针而必须全部编码并做跨语言类型转换。",
+      "section": "sec_problems_with_rpc"
+    },
+    {
+      "front": "对比 DNS 负载均衡、集中式服务发现系统和服务网格在动态服务环境里的特点。",
+      "back": "DNS 受缓存和变更传播延迟影响易指到过期 IP；服务发现系统靠注册表加心跳提供实时端点和元数据；服务网格把发现与边车代理融合，额外包揽 TLS 加密与调用追踪。",
+      "section": "sec_encoding_service_discovery"
+    },
+    {
+      "front": "在常规服务数据流中，请求和响应各自主要保证哪个方向的兼容？",
+      "back": "因为通常可以先升级所有服务端再升级客户端，所以新服务器读老请求需要向后兼容，老客户端读新响应需要向前兼容；跨组织难以强迫升级时则常并存多版 API。",
+      "section": "data-encoding-and-evolution-for-rpc"
+    },
+    {
+      "front": "Temporal 等持久化执行引擎怎样做到跨服务的“恰好一次语义”，有哪些工程限制？",
+      "back": "靠把所有 RPC 与状态变更顺序记进 WAL，失败重跑跳过已成功步骤直接喂回旧结果。限制是外部服务仍须幂等、代码必须确定性，且改调用顺序会破坏在途实例重放。",
+      "section": "durable-execution"
+    },
+    {
+      "front": "消息代理相比直接发起 RPC 通信有哪些核心优势？",
+      "back": "接收者过载或挂掉时可充当缓冲、崩溃恢复后自动重投防丢消息、发送者免除服务发现、可扇出给多个订阅者，且在逻辑上彻底解耦发送者和接收者。",
+      "section": "sec_encoding_dataflow_msg"
+    },
+    {
+      "front": "为什么说“位置透明性”在分布式 actor 模型中比在 RPC 中好用得多？",
+      "back": "因为 actor 模型从单进程内起就本来假定消息可能丢失、不作必达承诺，所以把消息通过编码发往远端节点只增加延迟差异，不像 RPC 那样掩盖可靠与不可靠的鸿沟。",
+      "section": "distributed-actor-frameworks"
+    }
+  ],
+  "systems": [
+    { "name": "Protocol Buffers / Apache Thrift / Cap'n Proto / FlatBuffers", "role": "模式驱动的二进制编码格式，前两者靠紧凑数字标签与变长整数演进，后两者实现免编解码的零拷贝访问" },
+    { "name": "Apache Avro / Confluent Schema Registry / Apicurio Registry", "role": "靠写入者与读取者双模式按名对齐的紧凑二进制编码与对象容器文件格式，配合注册表管理模式版本与兼容性校验" },
+    { "name": "JSON Schema / OpenAPI (Swagger) / FastAPI / Spring Boot / gRPC", "role": "定义与实现 Web 服务契约及校验规则的主流工具链，覆盖基于 JSON 的 REST 与基于 Protobuf 的高性能 RPC" },
+    { "name": "Nginx / HAProxy / Istio / Linkerd", "role": "软件负载均衡器与依托边车容器接管动态服务发现、TLS 加密和链路可观测性的服务网格代表" },
+    { "name": "Temporal / Restate / Airflow / Dagster / Camunda", "role": "各类工作流编排引擎，分别聚焦 ETL 数据管道编排、BPMN 图形流程以及基于日志重放的持久化执行" },
+    { "name": "RabbitMQ / Apache Kafka / NATS / Amazon Kinesis", "role": "提供点对点队列或广播主题分发、消息持久化缓冲与模式校验支持的事件驱动消息代理" },
+    { "name": "Akka / Microsoft Orleans / Erlang/OTP", "role": "把隔离本地状态与异步消息并发透明扩展到多节点集群的分布式 actor 框架" }
+  ],
+  "demoIdeas": [
+    {
+      "title": "同一条 JSON 记录的三重二进制解剖对比器",
+      "section": "sec_encoding_avro",
+      "description": "使用示例 5-2 的 `Person` 记录，并排渲染 MessagePack（66 字节）、Protocol Buffers（33 字节）和 Avro（32 字节）的逐字节彩色切片图。鼠标悬停任一字节段即可高亮字段名、标签号、类型位、varint 字节和 UTF-8 字符串各自耗费的字节数，还能动手勾选删掉某字段或改字段名查看三者字节流变化。"
+    },
+    {
+      "title": "Avro 写入者模式 vs 读取者模式双栏对齐演练场",
+      "section": "the-writers-schema-and-the-readers-schema",
+      "description": "左侧编辑写入者模式并编码生成无标签纯值字节流，右侧尝试修改读取者模式（调换字段顺序、删字段、加带或不带默认值的字段、给旧字段加 alias），实时演示 Avro 引擎如何按字段名连线转换或标红报错指出哪一侧兼容性被破坏。"
+    },
+    {
+      "title": "滚动升级“保留未知字段”与持久工作流“重放断层”沙盒",
+      "section": "durable-execution",
+      "description": "提供两个交互实验：实验一模拟 v1 与 v2 实例并发读写数据库，勾选“v1 解码丢弃未知字段”对比写回后的数据丢失；实验二步进运行 Temporal 支付工作流，在扣款后触发节点崩溃并用不同调用顺序的重放代码重启，观察 WAL 重放匹配错位如何导致状态损坏。"
+    }
+  ]
+}

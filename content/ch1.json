@@ -1,0 +1,1033 @@
+{
+  "id": "ch1",
+  "num": 1,
+  "part": "I",
+  "title": "数据系统架构的权衡",
+  "titleEn": "Trade-Offs in Data Systems Architecture",
+  "tagline": "在事务分析、云与自建、单机与集群及合规间做取舍",
+  "coreQuestions": [
+    "为什么同一个数据库很难同时服务高并发事务（OLTP）和大规模分析（OLAP）？",
+    "怎样区分记录系统与衍生数据系统，才能理清复杂的数据流向？",
+    "什么时候该采用云原生托管服务，什么时候自托管甚至留在单机更划算？",
+    "GDPR 被遗忘权与数据最小化原则，会对底层存储架构提出哪些硬约束？"
+  ],
+  "summary": "数据系统没有放之四海而皆准的最优解，架构设计本质上是在相互冲突的目标之间做权衡。本章先区分服务外部交互的 OLTP 事务型系统与服务商业智能和机器学习的 OLAP 分析型系统，顺着 ETL、数据仓库、数据湖到数据湖仓的脉络界定记录系统与衍生数据；再对比软件运维光谱上自托管、IaaS 与云原生服务（包括存储与计算分离、多租户和按量计费）的得失；接着分析单机方案为何仍是重要起点，对比微服务、无服务器与超级计算；最后把隐私法规与数据最小化纳入架构成本，为全书建立共同术语。",
+  "takeaways": [
+    "数据系统的设计重点不在某一款工具，而在根据负载、团队和法规做出的权衡：事务与分析、云与自托管、单机与分布式、业务诉求与用户权利之间都需要取舍。",
+    "OLTP 面向交互式点查询与单条写，OLAP 面向大范围扫描聚合；企业常靠 ETL 把多个 OLTP 数据孤岛汇入数据仓库或数据湖，HTAP 虽能兼顾混合负载却无法取代统一数据仓库。",
+    "数据库本身无所谓记录系统还是衍生数据系统，区别全看它在应用里的用法；理清哪些数据由哪份权威数据源衍生而来，是梳理复杂架构的关键。",
+    "云原生不是把传统软件搬上虚拟机，而是建立在对象存储等高层托管服务之上，把存储与计算解耦；它靠按量计费省去容量规划，但把容量控制转成了成本优化和供应商锁定风险。",
+    "单台机器能解决的问题就别急着分布式化，因为网络不可靠、跨机调用慢、故障难排查；微服务本质上用技术拆分解耦团队协调成本，小团队盲目拆分只会徒增开销。",
+    "存储数据的真实成本除了云账单，还包含泄露、罚款和用户安全风险；遵守 GDPR 被遗忘权与数据最小化原则，有时意味着某些数据从一开始就不该存。"
+  ],
+  "sections": [
+    {
+      "id": "sec_introduction_analytics",
+      "gist": "企业数据分化出事务型与分析型两套系统，也催生了专门的数据工程角色。",
+      "points": [
+        "后端工程师构建服务外部用户的事务型系统，业务分析师与数据科学家则靠分析型系统出报表或训练模型。",
+        "分析型系统保存事务型数据的只读副本并做查询优化，两边集成需求催生了数据工程师与分析工程师。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_introduction_oltp",
+      "gist": "OLTP 主打低延迟点查询与单条写，OLAP 主打扫描海量记录做聚合统计。",
+      "points": [
+        "OLTP 运行应用预定义的固定查询，保存当前最新状态，数据集通常在 GB 到 TB 之间。",
+        "OLAP 支持分析师或 BI 工具自由写 SQL 查询事件历史，规模达 TB 到 PB，面向用户的实时分析则由 Pinot/Druid/ClickHouse 等承担。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_introduction_dwh",
+      "gist": "为破解数据孤岛并隔离分析负载，企业用 ETL 将数据汇入数据仓库。",
+      "points": [
+        "分析师直查 OLTP 库会撞上跨库孤岛、模式不适、资源抢占和安全合规四道墙。",
+        "数据仓库通过定期转储或更新流跑 ETL/ELT（SaaS 数据靠 Fivetran 等连接器），HTAP 适合单应用混合读写但替代不了企业级统一仓库。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "from-data-warehouse-to-data-lake",
+      "gist": "数据湖以原始文件形态承接非结构化与机器学习需求，数据湖仓则在湖上直接跑 SQL。",
+      "points": [
+        "数据科学家做特征工程或非结构化提取更常用 pandas、R 和 Spark，而非关系型数据仓库。",
+        "数据湖把各类原始文件（遵循寿司原则）廉价存进对象存储，数据湖仓再加元数据层与查询引擎（Hive/Spark SQL/Trino）实现湖仓一体。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "beyond-the-data-lake",
+      "gist": "分析数据流向实时流处理与反向 ETL，数据产品重新回流事务型系统。",
+      "points": [
+        "DataOps 强调数据管道的治理、运维与隐私合规，流处理把分析时效从按天批跑缩短到秒级响应。",
+        "反向 ETL 将模型或特征等数据产品借助 TFX、MLflow 等工具回输给线上事务系统，驱动推荐等面向用户的功能。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_introduction_derived",
+      "gist": "记录系统存唯一权威真相，衍生数据从源头转换而来，损坏后可重建。",
+      "points": [
+        "记录系统是权威数据源，通常规范化存储每条事实；衍生数据（缓存、索引、物化视图、分析副本）为读性能做冗余。",
+        "系统归属哪一类不取决于所用数据库产品，而取决于应用用法；数据一变就必须靠数据集成同步更新衍生视图。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_introduction_cloud",
+      "gist": "软件开发与运维外包程度形成连续谱，横跨自建、IaaS 到 SaaS。",
+      "points": [
+        "核心竞争力适合自建，例行通用能力可交给供应商，中间档是把开源或商业软件装在自有硬件或云上 IaaS 虚拟机里自托管。",
+        "用不用 Kubernetes 等编排工具与这条光谱正交，对数据架构影响较小。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_introduction_cloud_tradeoffs",
+      "gist": "云服务赢在弹性和免除基础运维，代价是失去底层控制权与面临供应商锁定。",
+      "points": [
+        "负载稳定且团队熟悉运维时自托管更省钱；缺乏专业运维或面对波峰波谷剧烈的交互式分析时，云服务能随时归还闲置算力。",
+        "托管服务看不到 OS 日志和内部指标，难自定义功能与排障，停服涨价且缺乏兼容 API 时还会陷入供应商锁定。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_introduction_cloud_native",
+      "gist": "云原生不只是按订阅付费，而是从架构底层专为发挥云设施弹性而设计。",
+      "points": [
+        "Aurora、Spanner、Snowflake、BigQuery 等原生设计带来了更快故障恢复、弹性扩缩与更大容量。",
+        "云原生架构依靠分层服务和存算分离，突破单机操作系统的限制。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "layering-of-cloud-services",
+      "gist": "云原生不在裸机或虚拟机上重造轮子，而是在对象存储等高层云服务之上继续叠加抽象。",
+      "points": [
+        "S3、Azure Blob 等对象存储用受限的读写 API 隐藏了底层磁盘与容灾细节，Snowflake 等再建在其上。",
+        "抽象层级越高越贴合特定用例；场景匹配就直接复用高层服务，不匹配再回退到底层 IaaS 自建。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_introduction_storage_compute",
+      "gist": "云原生放弃本地盘和虚拟块设备开销，将持久化存储与计算彻底解耦并常采用多租户。",
+      "points": [
+        "云主机本地盘易随故障或缩容丢失，EBS 等虚拟块设备每次 I/O 都要走网络且有模拟开销。",
+        "云数据库常把小值管在独立服务、大块落入对象存储实现存算分离；多租户提高资源利用率但必须严防租户间干扰。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_introduction_operations",
+      "gist": "云时代运维从管单机转向编排服务，容量规划变成了财务规划，性能优化变成了成本优化。",
+      "points": [
+        "DevOps 与 SRE 推动自动化、临时实例、高频发布、事故复盘与组织知识留存。",
+        "按量计费虽省去了预估买盘，但云配额管控、多云服务手工集成以及应用安全和排障仍离不开运维团队。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_introduction_distributed",
+      "gist": "容错、伸缩、低延迟、弹性、专用硬件、数据驻留和低碳调度等理由推动系统走向分布式。",
+      "points": [
+        "多用户设备交互天生就是分布式的；多机部署还能分摊负载、就近服务全球用户、按需使用 GPU 或大内存机型。",
+        "数据驻留法律要求本地数据本地存，批处理作业还可借分布式弹性迁往可再生电力充裕的时段和地区。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_introduction_dist_sys_problems",
+      "gist": "分布式带来网络失败、高延迟和跨库一致难题，能单机跑完的事就别急着拆分布。",
+      "points": [
+        "每次跨网调用都可能超时失败且不敢盲目重试，调用耗时远超进程内函数，节点多未必比单线程快。",
+        "排查慢调用要靠 OpenTelemetry、Jaeger 等可观测性追踪；只要单机 DuckDB/SQLite 扛得住，单节点更简单便宜。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_introduction_microservices",
+      "gist": "微服务靠技术拆分减少大团队协作摩擦，无服务器则把按量计费延伸到代码执行时长。",
+      "points": [
+        "服务各自独占数据库以防表结构暴露成耦合 API，代价是引入 K8s 运维复杂度、联调测试困难与 API 演化陷阱。",
+        "小团队上微服务往往得不偿失；FaaS 等无服务器按实际运行时间计费，但存在运行时限制和冷启动延迟。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "id17",
+      "gist": "超级计算追求科学计算的极限低延迟，云计算则优先保住多租户隔离与高可用。",
+      "points": [
+        "HPC 依赖可信用户的共享内存、RDMA 和专用环面网络，节点坏了常停掉整集群从磁盘检查点重算。",
+        "云数据中心跑互不信任租户的在线服务，用 IP/以太网 Clos 拓扑与虚拟化隔离，不能轻易停机重算。"
+      ],
+      "importance": 1
+    },
+    {
+      "id": "sec_introduction_compliance",
+      "gist": "隐私法规与数据安全风险倒逼工程实践，数据最小化要求不该存的数据尽早删除。",
+      "points": [
+        "GDPR 被遗忘权与不可变日志、衍生模型之间存在张力，同时 PCI 和 SOC 2 审计也日趋严格。",
+        "把泄露、罚款和强迫交出数据危及用户的风险算入存储成本，往往会得出少存即安全的结论。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "summary",
+      "gist": "总结全章四组核心权衡：事务与分析、云与自建、单机与分布式、业务与用户权利。",
+      "points": [
+        "OLTP 与 OLAP、云原生存算分离、单节点优先、合规约束，共同构成后续十三章的概念底座。",
+        "没有唯一正确答案，工程判断在于看清每种选择换来了什么、又付出了什么代价。"
+      ],
+      "importance": 2
+    }
+  ],
+  "concepts": [
+    {
+      "id": "data-intensive-application",
+      "name": "数据密集型应用",
+      "en": "Data-Intensive Application",
+      "aliases": ["数据密集型系统"],
+      "def": "主要难点来自数据量、数据复杂度或变化速度，而非单纯算力瓶颈的应用系统。",
+      "detail": "与专注把巨大计算任务并行化的计算密集型系统不同，数据密集型应用操心海量数据如何存储、检索、变更、在故障和并发下维持一致并保持高可用。这类应用常由数据库、缓存、搜索索引、流处理和批处理等构件拼装而成。",
+      "section": "sec_introduction_analytics",
+      "importance": 3,
+      "systems": []
+    },
+    {
+      "id": "oltp",
+      "name": "联机事务处理",
+      "en": "Online Transaction Processing",
+      "aliases": ["OLTP", "事务型系统"],
+      "def": "面向最终用户交互、以低延迟点查询和单条记录增删改为特征的访问模式。",
+      "detail": "事务型系统承载着应用产生的最新状态，数据规模通常在 GB 到 TB 级。为防止越权读写或慢查询拖垮其他用户，OLTP 数据库一般只允许执行应用代码里预先写好的一组固定查询。",
+      "section": "sec_introduction_oltp",
+      "importance": 3,
+      "systems": ["MySQL", "PostgreSQL", "MongoDB", "AWS Aurora"]
+    },
+    {
+      "id": "olap",
+      "name": "联机分析处理",
+      "en": "Online Analytic Processing",
+      "aliases": ["OLAP", "分析型系统"],
+      "def": "面向内部决策或数据科学、需要扫描海量历史记录做聚合统计的查询访问模式。",
+      "detail": "分析型系统通常保存从事务型系统复制来的只读事件历史，规模可达 TB 至 PB。分析师和数据科学家会在上面直接编写任意 SQL 或用 BI 工具生成探索性查询。",
+      "section": "sec_introduction_oltp",
+      "importance": 3,
+      "systems": ["Snowflake", "Google BigQuery", "ClickHouse", "Apache Spark"]
+    },
+    {
+      "id": "point-query",
+      "name": "点查询",
+      "en": "Point Query",
+      "aliases": [],
+      "def": "按特定主键或索引键精确查找单条或少数几条记录的数据库读取方式。",
+      "detail": "点查询是 OLTP 应用最典型的读模式，例如打开一篇帖子或查某个联系人资料。因为只取少量记录，配合合适索引能保持毫秒级甚至亚毫秒级响应。",
+      "section": "sec_introduction_oltp",
+      "importance": 2,
+      "systems": []
+    },
+    {
+      "id": "product-analytics",
+      "name": "产品分析",
+      "en": "Product Analytics",
+      "aliases": ["实时分析"],
+      "def": "使用专为大量记录聚合而优化的分析型引擎，直接支撑面向外部用户的产品功能。",
+      "detail": "传统分析只服务内部管理层或科学家，产品分析则把毫秒到秒级的聚合查询直接嵌进对客产品界面里。这类场景往往需要 Pinot、Druid 或 ClickHouse 等专门的低延迟分析存储。",
+      "section": "sec_introduction_oltp",
+      "importance": 1,
+      "systems": ["Apache Pinot", "Apache Druid", "ClickHouse"]
+    },
+    {
+      "id": "data-warehouse",
+      "name": "数据仓库",
+      "en": "Data Warehouse",
+      "aliases": ["数仓"],
+      "def": "集中保存企业各个 OLTP 系统数据的只读副本、专为商业智能 SQL 分析优化的独立数据库。",
+      "detail": "从 20 世纪 80 年代末开始，企业把分析查询从 OLTP 库剥离到数据仓库，既解决跨库数据孤岛和模式不适，也避免昂贵聚合把线上用户拖慢或暴露隔离网络里的生产库。内部常采用更贴合列扫描的存储格式。",
+      "section": "sec_introduction_dwh",
+      "importance": 3,
+      "systems": ["Snowflake", "Google BigQuery", "Azure Synapse Analytics", "Teradata"]
+    },
+    {
+      "id": "data-silo",
+      "name": "数据孤岛",
+      "en": "Data Silo",
+      "aliases": [],
+      "def": "企业各业务系统由不同团队独立维护、数据分散在彼此隔离的数据库里难以联合查询的状态。",
+      "detail": "大型组织常有数十上百个各自独立的 OLTP 库，分别管网站、收银、库存和物流。想要跨部门算一张汇总报表时，很难对几十个库直接发一条查询，必须借助数据仓库或数据湖集中整合。",
+      "section": "sec_introduction_dwh",
+      "importance": 2,
+      "systems": []
+    },
+    {
+      "id": "etl",
+      "name": "ETL 抽取-转换-加载",
+      "en": "Extract-Transform-Load",
+      "aliases": ["ETL", "ELT"],
+      "def": "从事务型系统抽取数据、清洗塑形为分析模式并加载进数据仓库或数据湖的标准流程。",
+      "detail": "数据抽取可以靠定期批量转储或持续更新流完成；若遇到 CRM 等外部 SaaS 系统，则需通过 Fivetran、AirByte 等连接器调 API 拉取。把转换和加载对调、先落库再转换的做法则叫 ELT。",
+      "section": "sec_introduction_dwh",
+      "importance": 3,
+      "systems": ["Fivetran", "Singer", "AirByte"]
+    },
+    {
+      "id": "htap",
+      "name": "混合事务/分析处理",
+      "en": "Hybrid Transactional/Analytic Processing",
+      "aliases": ["HTAP"],
+      "def": "试图在单一数据库系统内同时承接低延迟 OLTP 读写与大范围分析查询的架构方案。",
+      "detail": "很多 HTAP 产品内部仍把一个 OLTP 引擎和一个分析引擎绑在统一接口后。由于微服务倾向一服务一库而企业需要统一数仓，HTAP 替代不了数据仓库，主要适合欺诈检测等需在同库内立刻分析并拦截的单应用负载。",
+      "section": "sec_introduction_dwh",
+      "importance": 2,
+      "systems": []
+    },
+    {
+      "id": "data-lake",
+      "name": "数据湖",
+      "en": "Data Lake",
+      "aliases": [],
+      "def": "基于廉价文件或对象存储、不强制统一模式而集中保留各类原始分析数据的存储库。",
+      "detail": "数据科学家做机器学习训练或文本图像分析时通常更爱 Python/Spark 而非关系型数仓。数据湖按事务系统产出的原始形态保存 Avro、Parquet、日志、图像甚至基因组文件，贯彻所谓“原始数据更好”的寿司原则。",
+      "section": "from-data-warehouse-to-data-lake",
+      "importance": 3,
+      "systems": ["Amazon S3", "Apache Spark"]
+    },
+    {
+      "id": "feature-engineering",
+      "name": "特征工程",
+      "en": "Feature Engineering",
+      "aliases": [],
+      "def": "把原始数据行与列转换成适合训练机器学习模型的数值向量或矩阵并优化表征的过程。",
+      "detail": "特征工程往往需要编写难以用标准 SQL 表达的定制逻辑，或结合自然语言处理、计算机视觉从非结构化评论和照片里抽取信号，是数据科学家把数据湖偏好推向主流的重要动因。",
+      "section": "from-data-warehouse-to-data-lake",
+      "importance": 1,
+      "systems": ["pandas", "scikit-learn", "Apache Spark"]
+    },
+    {
+      "id": "data-pipeline",
+      "name": "数据管道",
+      "en": "Data Pipeline",
+      "aliases": [],
+      "def": "泛化的 ETL 链条，负责在多类事务系统、数据湖、仓库与流处理引擎之间搬运和加工数据。",
+      "detail": "现代数据管道不再只是把 OLTP 数据导进关系仓库的单一路径：数据湖常作为中转站，按“寿司原则”保留原始文件形态供后续不同消费者按需转换，同时受 DataOps 治理与运维约束。",
+      "section": "from-data-warehouse-to-data-lake",
+      "importance": 2,
+      "systems": []
+    },
+    {
+      "id": "data-lakehouse",
+      "name": "数据湖仓",
+      "en": "Data Lakehouse",
+      "aliases": ["湖仓一体"],
+      "def": "直接在数据湖文件存储之上叠加元数据层与查询执行引擎、兼跑 SQL 数仓与机器学习负载的架构。",
+      "detail": "与其把数据从数据湖二次搬运进独立数据仓库，数据湖仓靠一层模式管理元数据加上 Hive、Spark SQL、Presto 或 Trino 等引擎，让商务报表和机器学习在同份对象存储文件上直接运行。",
+      "section": "from-data-warehouse-to-data-lake",
+      "importance": 2,
+      "systems": ["Apache Hive", "Spark SQL", "Presto", "Trino"]
+    },
+    {
+      "id": "reverse-etl",
+      "name": "反向 ETL",
+      "en": "Reverse ETL",
+      "aliases": [],
+      "def": "把分析型系统加工出的洞见、统计指标或机器学习模型反过来输送回事务型系统的过程。",
+      "detail": "经典 ETL 把生产库数据抽去分析；反向 ETL 则把在仓库或数据湖里训练好的商品推荐模型、用户风险评分重新放回面向用户的线上服务发挥作用，使分析直接变成生产能力。",
+      "section": "beyond-the-data-lake",
+      "importance": 1,
+      "systems": ["TFX", "Kubeflow", "MLflow"]
+    },
+    {
+      "id": "data-product",
+      "name": "数据产品",
+      "en": "Data Product",
+      "aliases": [],
+      "def": "在分析型系统里构建并实际投入线上或业务使用的产出，如推荐模型与评分服务。",
+      "detail": "当机器学习模型或衍生指标通过反向 ETL 部署进生产环境，直接给最终用户输出“买了 X 也买了 Y”的推荐或决策支持时，这类分析产出就成了真正交付价值的数据产品。",
+      "section": "beyond-the-data-lake",
+      "importance": 1,
+      "systems": ["TFX", "Kubeflow", "MLflow"]
+    },
+    {
+      "id": "system-of-record",
+      "name": "记录系统",
+      "en": "System of Record",
+      "aliases": ["权威数据源", "Source of Truth"],
+      "def": "保存某类数据唯一权威或规范版本、新写入最先落地的核心系统。",
+      "detail": "记录系统里每项事实通常只规范化存一份。当别的系统里的数据和它对不上时，按照定义必须以记录系统为准。同一个数据库产品在某个应用里是记录系统，换个用法也可能只是衍生系统。",
+      "section": "sec_introduction_derived",
+      "importance": 3,
+      "systems": []
+    },
+    {
+      "id": "derived-data",
+      "name": "衍生数据",
+      "en": "Derived Data",
+      "aliases": ["衍生数据系统"],
+      "def": "以其他系统的现有数据为源头、经转换或处理得到的数据集，丢失后可从源头重建。",
+      "detail": "缓存、二级索引、反规范化值、物化视图、搜索索引、分析数仓和训练出的 ML 模型都属于衍生数据。技术上它是冗余副本，却是把读查询做快、多视角查看数据的必要手段，但必须同步追踪源头变更。",
+      "section": "sec_introduction_derived",
+      "importance": 3,
+      "systems": []
+    },
+    {
+      "id": "saas",
+      "name": "软件即服务 SaaS",
+      "en": "Software as a Service",
+      "aliases": ["SaaS", "云服务"],
+      "def": "由外部供应商开发并全面运维、客户只能通过 Web 界面或 API 订阅使用的软件交付模式。",
+      "detail": "处在开发与运维外包连续谱最右端，SaaS 适合非核心或运维门槛高的能力。虽然免去运维负担并能弹性应对波动负载，却也带来不能自改功能、无法看底层日志和被供应商锁定的风险。",
+      "section": "sec_introduction_cloud",
+      "importance": 2,
+      "systems": []
+    },
+    {
+      "id": "self-hosting",
+      "name": "自托管",
+      "en": "Self-Hosting",
+      "aliases": ["自建运维"],
+      "def": "选用现成的开源或商业软件，由团队自己部署到自有硬件或云虚拟机上运行维护。",
+      "detail": "处在完全自研与全托管 SaaS 中间。当负载稳定且团队熟悉对应系统的调优与排障时，自托管往往比云托管更省钱，也能拿到完整系统日志与性能指标，做针对性参数调优。",
+      "section": "sec_introduction_cloud",
+      "importance": 2,
+      "systems": ["MySQL", "PostgreSQL", "MongoDB", "ClickHouse"]
+    },
+    {
+      "id": "iaas",
+      "name": "基础设施即服务 IaaS",
+      "en": "Infrastructure as a Service",
+      "aliases": ["IaaS"],
+      "def": "云服务商向用户出租配备好 CPU、内存、磁盘和网络带宽的虚拟机实例的模式。",
+      "detail": "比起买物理机放进数据中心机架（本地部署），IaaS 开机更快、规格选择更多；但一旦机器启好，上面跑什么软件、怎么做系统补丁和数据库高可用，依然和传统主机一样归用户自己管。",
+      "section": "sec_introduction_cloud",
+      "importance": 2,
+      "systems": []
+    },
+    {
+      "id": "vendor-lock-in",
+      "name": "供应商锁定",
+      "en": "Vendor Lock-In",
+      "aliases": [],
+      "def": "由于云服务缺乏标准兼容 API，导致客户在涨价、停服或改版时难以迁往其他平台的困境。",
+      "detail": "一旦深度绑在某个专有云服务的非标准接口和计费模型上，重迁成本极高，供应商停更、大幅提价或改动产品行为时你只能被动承受；选择提供兼容标准 API 的替代品能缓解这一风险。",
+      "section": "sec_introduction_cloud_tradeoffs",
+      "importance": 2,
+      "systems": []
+    },
+    {
+      "id": "cloud-native",
+      "name": "云原生",
+      "en": "Cloud-Native",
+      "aliases": ["云原生架构"],
+      "def": "从设计之初就围绕云环境特点构建，利用分层云服务与存算分离发挥弹性的系统架构。",
+      "detail": "不同于把传统单机软件直接塞进云虚拟机，云原生数据库（如 Aurora、Spanner、Snowflake、BigQuery）直接建在对象存储和专有分布式存储层上，因而在同硬件下性能更佳、故障恢复更快、扩缩更迅速。",
+      "section": "sec_introduction_cloud_native",
+      "importance": 3,
+      "systems": ["AWS Aurora", "Google Cloud Spanner", "Snowflake", "Google BigQuery"]
+    },
+    {
+      "id": "object-storage",
+      "name": "对象存储",
+      "en": "Object Storage",
+      "aliases": ["对象存储服务"],
+      "def": "屏蔽底层物理磁盘与机器分布、专用于长期存放数百 KB 到数 GB 大文件的云存储服务。",
+      "detail": "Amazon S3、Azure Blob Storage、Cloudflare R2 等对象存储提供比 POSIX 文件系统受限的读写 API，换来自动跨机分布、免容量规划与单盘损坏不丢数据的可靠性，常充当数据湖和存算分离架构的底座。",
+      "section": "layering-of-cloud-services",
+      "importance": 2,
+      "systems": ["Amazon S3", "Azure Blob Storage", "Cloudflare R2"]
+    },
+    {
+      "id": "block-device",
+      "name": "块设备",
+      "en": "Block Device",
+      "aliases": ["虚拟磁盘"],
+      "def": "按固定大小数据块（通常 4 KiB）提供读写接口的存储抽象，云上常以网络服务模拟提供。",
+      "detail": "Amazon EBS、Azure 托管磁盘等虚拟磁盘把远程集群伪装成一块本地挂载的物理块设备，让传统基于磁盘的数据库能在云上跑；但模拟有额外开销，且每次磁盘 I/O 本质上都是一次网络调用，受网络波动影响极深。",
+      "section": "sec_introduction_storage_compute",
+      "importance": 2,
+      "systems": ["Amazon EBS", "Azure Managed Disks", "Google Cloud Persistent Disks"]
+    },
+    {
+      "id": "separation-of-storage-and-compute",
+      "name": "存储与计算分离",
+      "en": "Separation of Storage and Compute",
+      "aliases": ["存算分离", "存算解耦"],
+      "def": "把负责持久化存数据的存储层与运行 CPU/内存查询的计算层拆成独立服务的架构模式。",
+      "detail": "传统架构里一台机器同时包揽磁盘存储和 CPU 计算；云原生数据库则绕开虚机本地盘和虚拟块设备，将小更新暂存于独立服务再把大块刷入 S3 等对象存储，从而让计算节点能随负载独立扩缩而不丢持久状态。",
+      "section": "sec_introduction_storage_compute",
+      "importance": 3,
+      "systems": ["Snowflake", "AWS Aurora", "Azure SQL DB Hyperscale"]
+    },
+    {
+      "id": "multitenancy",
+      "name": "多租户",
+      "en": "Multitenancy",
+      "aliases": ["多租户架构"],
+      "def": "不给单个客户独配机器，而是用同一套服务在共享硬件上同时处理多个客户数据与计算的模式。",
+      "detail": "多租户极大提升了云服务的硬件利用率并简化伸缩管理，但工程上必须严防“噪声邻居”：做好隔离与限流，确保一个租户的大查询或漏洞不影响其他租户的性能和数据安全。",
+      "section": "sec_introduction_storage_compute",
+      "importance": 2,
+      "systems": []
+    },
+    {
+      "id": "devops",
+      "name": "DevOps",
+      "en": "DevOps / SRE",
+      "aliases": ["SRE", "站点可靠性工程"],
+      "def": "把开发与运维融合进同一团队、共同负责服务交付和生产稳定的工程文化与实践。",
+      "detail": "面对云服务的服务级抽象，DevOps 与 Google SRE 实践强调可重复的自动化、短生命周期临时实例、频繁小步发布、事故无责学习与文档化组织记忆，接管选型、服务集成与成本控制等高层运维任务。",
+      "section": "sec_introduction_operations",
+      "importance": 2,
+      "systems": []
+    },
+    {
+      "id": "metered-billing",
+      "name": "按量计费",
+      "en": "Metered Billing",
+      "aliases": [],
+      "def": "不必提前预购固定磁盘容量或服务器实例，而是按实际占用存储或执行耗时付费的模式。",
+      "detail": "云存储和无服务器 FaaS 都把资源付费推向按量计费，消除了“盯剩余磁盘、提前加机器”的传统容量规划；但反过来迫使运维盯紧账单、做成本优化和资源配额管理，防止用不上的资源偷偷烧钱。",
+      "section": "sec_introduction_operations",
+      "importance": 2,
+      "systems": []
+    },
+    {
+      "id": "distributed-system",
+      "name": "分布式系统",
+      "en": "Distributed System",
+      "aliases": [],
+      "def": "由多台机器（节点）通过网络通信协作共同组成的一个软件系统。",
+      "detail": "多机分布可换取容错、横向可伸缩、就近降低延迟、云上弹性、专用硬件搭配以及法规和低碳调度，但伴随网络随时可能失败、调用慢及跨库一致难等沉重代价，因此能单机完成的事就不宜贸然分布化。",
+      "section": "sec_introduction_distributed",
+      "importance": 3,
+      "systems": []
+    },
+    {
+      "id": "elasticity",
+      "name": "弹性",
+      "en": "Elasticity",
+      "aliases": [],
+      "def": "随着系统负载波峰波谷自动或迅速增减计算资源、只为实际使用资源付费的能力。",
+      "detail": "单机或自购硬件通常必须按峰值流量预先配置资源，闲时白白空转；云端分布式部署在突发查询到来时拉起更多无状态算力节点，算完即释放，尤其适合波动剧烈的交互式分析负载。",
+      "section": "sec_introduction_distributed",
+      "importance": 2,
+      "systems": ["Snowflake", "Google BigQuery"]
+    },
+    {
+      "id": "data-residency",
+      "name": "数据驻留",
+      "en": "Data Residency",
+      "aliases": ["数据本地化合规"],
+      "def": "国家或地区法规要求管辖范围内人员的相关数据必须在本地境内存储与处理的合规约束。",
+      "detail": "数据驻留法规的适用范围依地区和行业（如医疗、金融或更广泛的个人数据）而异。服务横跨多个司法管辖区的应用不能只把数据集中放进一个机房，只能按地域把数据分散部署在多地节点上。",
+      "section": "sec_introduction_distributed",
+      "importance": 2,
+      "systems": []
+    },
+    {
+      "id": "observability",
+      "name": "可观测性",
+      "en": "Observability",
+      "aliases": [],
+      "def": "收集分布式系统的内部执行数据并支持自由查询，用以分析指标与排查疑难故障的技术体系。",
+      "detail": "当跨越数十个节点的请求突然变慢时，光看单个服务日志难以定界。可观测性平台既提供全局延迟吞吐趋势，也能配合追踪串联单次请求经历过的每台服务器和数据库。",
+      "section": "sec_introduction_dist_sys_problems",
+      "importance": 2,
+      "systems": ["OpenTelemetry", "Zipkin", "Jaeger"]
+    },
+    {
+      "id": "tracing",
+      "name": "分布式追踪",
+      "en": "Distributed Tracing",
+      "aliases": ["追踪"],
+      "def": "记录单次请求从客户端到各个下游服务器的完整调用链路与耗时分布的诊断手段。",
+      "detail": "OpenTelemetry、Zipkin 和 Jaeger 等追踪工具给请求打上关联标识，直观标出哪个客户端为了什么操作调了哪个节点、卡在哪一段网络或慢查询里，是可观测性的关键支柱。",
+      "section": "sec_introduction_dist_sys_problems",
+      "importance": 2,
+      "systems": ["OpenTelemetry", "Zipkin", "Jaeger"]
+    },
+    {
+      "id": "microservices",
+      "name": "微服务",
+      "en": "Microservices",
+      "aliases": ["微服务架构"],
+      "def": "把复杂应用按职责拆成多个独立部署、通过网络 API 通信、各自独占数据库的小服务。",
+      "detail": "由面向服务架构演化而来，微服务用技术拆分换取大公司多团队的独立更新和硬件定制能力。服务间不共享数据库防止结构锁死，但也付出 K8s 运维成本、开发联调复杂及 API 难演化的代价，小团队往往得不偿失。",
+      "section": "sec_introduction_microservices",
+      "importance": 3,
+      "systems": ["Kubernetes", "gRPC", "OpenAPI"]
+    },
+    {
+      "id": "serverless",
+      "name": "无服务器",
+      "en": "Serverless",
+      "aliases": ["FaaS", "函数即服务"],
+      "def": "由云厂商按请求自动分配和回收算力、用户只为实际代码执行或用量付费的部署模式。",
+      "detail": "“无服务器”并不是没有服务器，而是把起停机器的运维外包给云商，让用户按运行耗时付费（FaaS），后来 BigQuery 和 Kafka 产品也借此指代自动缩容按量计费。代偿是函数冷启动慢且运行时和时长受限。",
+      "section": "sec_introduction_microservices",
+      "importance": 2,
+      "systems": ["Google BigQuery", "Serverless Kafka"]
+    },
+    {
+      "id": "hpc",
+      "name": "高性能计算 HPC",
+      "en": "High-Performance Computing",
+      "aliases": ["超级计算", "超算"],
+      "def": "面向科学仿真与复杂求解、靠邻近节点共享内存和 RDMA 追求极低通信延迟的大规模计算路线。",
+      "detail": "与服务互不信任多租户的云计算不同，HPC 跑天气、分子动力学或偏微分方程批作业，节点间常用专用环面或网格拓扑。节点出故障时往往直接停掉整集群，修好后从最近的磁盘检查点重启。",
+      "section": "id17",
+      "importance": 1,
+      "systems": []
+    },
+    {
+      "id": "gdpr",
+      "name": "GDPR",
+      "en": "General Data Protection Regulation",
+      "aliases": ["通用数据保护条例"],
+      "def": "2018 年起在欧洲生效、赋予个人对自身数据更大控制权并严格限制数据收集与留存的隐私法规。",
+      "detail": "GDPR 及 CCPA 等同类隐私法确立了目的限定、数据最小化和被遗忘权等高层原则。它不指定具体技术栈，却直接挑战不可变日志与衍生模型等底层存储设计，并伴随高额合规罚款风险。",
+      "section": "sec_introduction_compliance",
+      "importance": 2,
+      "systems": []
+    },
+    {
+      "id": "ethics",
+      "name": "数据伦理",
+      "en": "Data Ethics",
+      "aliases": ["工程伦理"],
+      "def": "工程团队在业务诉求之外主动评估系统对个人隐私、公平性及社会影响的责任意识。",
+      "detail": "现代数据系统影响着贷款、面试筛选、嫌疑人判定乃至舆论导向。并非人人都要成法律专家，但具备基本法律与伦理常识、不盲目囤积高危敏感信息，与懂分布式基础同样重要。",
+      "section": "sec_introduction_compliance",
+      "importance": 2,
+      "systems": []
+    },
+    {
+      "id": "right-to-be-forgotten",
+      "name": "被遗忘权",
+      "en": "Right to Be Forgotten",
+      "aliases": ["删除权"],
+      "def": "GDPR 等法规赋予个人要求服务方彻底删除自己个人数据的法定权利。",
+      "detail": "这条法律要求与现代数据系统的底层设计产生直接冲突：很多存储依赖不可变仅追加日志，而且数据可能已经经过 ETL 渗入多个数据湖文件乃至训练好的机器学习模型，如何精准抹除仍是一大工程难题。",
+      "section": "sec_introduction_compliance",
+      "importance": 2,
+      "systems": []
+    },
+    {
+      "id": "data-minimization",
+      "name": "数据最小化",
+      "en": "Data Minimization",
+      "aliases": ["Datensparsamkeit"],
+      "def": "只为明确特定目的收集最少个人数据、用完即删而不为“将来可能有用”长期囤积的原则。",
+      "detail": "与盲目囤数据的早期大数据思路相反，算入数据泄露声誉损失、违规罚款及被政府强索给用户带来的安全危险后，很多数据根本不值得存；只存必要信息既符合 GDPR，也降低了系统的合规成本。",
+      "section": "sec_introduction_compliance",
+      "importance": 2,
+      "systems": []
+    }
+  ],
+  "relations": [
+    { "from": "oltp", "to": "olap", "type": "contrasts", "label": "低延迟交互点读写对比大范围扫描聚合" },
+    { "from": "point-query", "to": "oltp", "type": "part-of", "label": "OLTP 应用最核心的按主键精确读取模式" },
+    { "from": "product-analytics", "to": "olap", "type": "is-a", "label": "嵌在面向用户产品里的实时分析型负载" },
+    { "from": "data-silo", "to": "data-warehouse", "type": "causes", "label": "多个 OLTP 库分散隔离催生统一数据仓库" },
+    { "from": "etl", "to": "data-warehouse", "type": "enables", "label": "从事务库抽取清洗并加载只读副本进数仓" },
+    { "from": "htap", "to": "etl", "type": "contrasts", "label": "企图单库兼顾混合负载以省去跨库 ETL" },
+    { "from": "data-warehouse", "to": "data-lake", "type": "contrasts", "label": "强制关系模式对比存各类原始文件的灵活湖" },
+    { "from": "feature-engineering", "to": "data-lake", "type": "causes", "label": "机器学习非结构化与向量转换催生数据湖" },
+    { "from": "data-pipeline", "to": "etl", "type": "is-a", "label": "现代跨多引擎传输数据的广义 ETL 管线" },
+    { "from": "data-lakehouse", "to": "data-lake", "type": "uses", "label": "在对象存储数据湖上加元数据与 SQL 引擎" },
+    { "from": "data-lakehouse", "to": "data-warehouse", "type": "contrasts", "label": "免除二次导入而在原始湖文件上直接跑分析" },
+    { "from": "stream-processing", "to": "data-pipeline", "type": "part-of", "label": "把按天批跑的分析延迟压缩至秒级实时响应" },
+    { "from": "reverse-etl", "to": "etl", "type": "contrasts", "label": "把分析产出反向回输至线上事务型系统" },
+    { "from": "reverse-etl", "to": "data-product", "type": "enables", "label": "将训练好的模型与评分部署为线上数据产品" },
+    { "from": "system-of-record", "to": "derived-data", "type": "contrasts", "label": "唯一权威源头对比损坏后可从头重建的副本" },
+    { "from": "olap", "to": "derived-data", "type": "is-a", "label": "消费他处生产数据的分析系统本质上是衍生数据" },
+    { "from": "data-warehouse", "to": "derived-data", "type": "is-a", "label": "汇集各事务库拷贝而成的大型分析衍生系统" },
+    { "from": "system-of-record", "to": "normalization", "type": "uses", "label": "权威数据通常采用规范化表示只存一份真相" },
+    { "from": "self-hosting", "to": "saas", "type": "contrasts", "label": "自己跑开源/商业软件对比全权外包给供应商" },
+    { "from": "iaas", "to": "self-hosting", "type": "enables", "label": "租用云虚拟机来部署自托管的现成数据库" },
+    { "from": "saas", "to": "vendor-lock-in", "type": "causes", "label": "缺乏兼容 API 的专有云服务会带来高迁移成本" },
+    { "from": "cloud-native", "to": "object-storage", "type": "uses", "label": "跳过底层磁盘而在对象存储之上分层构建" },
+    { "from": "cloud-native", "to": "separation-of-storage-and-compute", "type": "uses", "label": "云原生数据库普遍把存储与算力解耦" },
+    { "from": "block-device", "to": "separation-of-storage-and-compute", "type": "contrasts", "label": "模拟传统本地盘对比专设的高层网络存储服务" },
+    { "from": "object-storage", "to": "separation-of-storage-and-compute", "type": "enables", "label": "承担廉价持久大数据块底座让算力自由扩缩" },
+    { "from": "cloud-native", "to": "multitenancy", "type": "uses", "label": "共享硬件服务多客户以榨取资源利用率" },
+    { "from": "devops", "to": "metered-billing", "type": "related", "label": "云上按量计费让运维从容量规划转向成本优化" },
+    { "from": "distributed-system", "to": "fault-tolerance", "type": "enables", "label": "跨机器与数据中心冗余防止单点坏掉停服" },
+    { "from": "distributed-system", "to": "elasticity", "type": "enables", "label": "靠增减分布式节点随负载波峰波谷伸缩资源" },
+    { "from": "data-residency", "to": "distributed-system", "type": "causes", "label": "各国本地存储法规迫使跨国服务多地域部署" },
+    { "from": "observability", "to": "distributed-system", "type": "solves", "label": "靠指标与链路查询排查多机慢查询与故障" },
+    { "from": "tracing", "to": "observability", "type": "part-of", "label": "追踪单次跨服务调用链是可观测性的关键手段" },
+    { "from": "microservices", "to": "distributed-system", "type": "is-a", "label": "按职责拆分、各自独立数据库的分布式服务架构" },
+    { "from": "microservices", "to": "distributed-transaction", "type": "contrasts", "label": "服务各守独立库且排斥跨服务分布式事务" },
+    { "from": "serverless", "to": "metered-billing", "type": "uses", "label": "将按量计费从云存储推进到代码执行时长" },
+    { "from": "hpc", "to": "cloud-native", "type": "contrasts", "label": "可停机重启的可信科学计算对比永不停服多租户云" },
+    { "from": "gdpr", "to": "right-to-be-forgotten", "type": "enables", "label": "法规明确赋予用户要求彻底删去个人数据的权利" },
+    { "from": "right-to-be-forgotten", "to": "log", "type": "contrasts", "label": "要求删除数据直接冲突于不可变仅追加日志设计" },
+    { "from": "data-minimization", "to": "gdpr", "type": "implements", "label": "不为将来或许有用而囤积正是 GDPR 合规原则" },
+    { "from": "ethics", "to": "data-minimization", "type": "related", "label": "计入泄露和人身安全风险后主动少存敏感数据" }
+  ],
+  "comparisons": [
+    {
+      "title": "事务型系统（OLTP）vs 分析型系统（OLAP）",
+      "section": "sec_introduction_oltp",
+      "headers": ["对比维度", "事务型系统（OLTP）", "分析型系统（OLAP）"],
+      "rows": [
+        ["主要读模式", "点查询（按主键读取单条或少量记录）", "扫描并聚合大量记录（计数、求和、均值）"],
+        ["主要写模式", "随机创建、更新和删除单条记录", "批量导入（ETL/ELT）或持续事件流追加"],
+        ["典型用户", "Web/移动应用最终用户；鉴权等机器调用", "内部分析师、数据科学家；欺诈检测等风控系统"],
+        ["查询方式", "应用代码里预先定义好的固定参数化查询", "分析师手写任意 SQL 或由 BI/可视化工具动态生成"],
+        ["数据代表含义", "数据的最新状态（当前时点快照）", "一段时间内发生过的完整事件历史"],
+        ["典型数据集规模", "GB 至 TB", "TB 至 PB"]
+      ],
+      "note": "产品分析（Pinot、Druid、ClickHouse）和 HTAP 是两者的交界，但大型企业通常仍需要统一数据仓库。"
+    },
+    {
+      "title": "数据仓库 vs 数据湖 vs 数据湖仓",
+      "section": "from-data-warehouse-to-data-lake",
+      "headers": ["对比维度", "数据仓库", "数据湖", "数据湖仓"],
+      "rows": [
+        ["存储形态与格式", "强关系表模式，写入前需 ETL 清洗规范化", "只管存原始文件（Parquet/Avro/文本/图像等）", "数据湖底层文件 + 开放元数据层（模式管理）"],
+        ["核心服务人群", "业务分析师与 BI 报表工具", "数据科学家（pandas、scikit-learn、Spark）", "同时承接 SQL 商业分析与机器学习训练"],
+        ["底层存储底座", "专用分析存储引擎或托管数仓存储", "廉价通用的对象存储（如 S3）", "对象存储之上直接挂载 Hive/Spark SQL/Trino 等引擎"],
+        ["核心工程优势", "SQL 查询极快、模式清晰规范", "成本低、遵循“寿司原则”不丢原始信息", "一份存储同时服务两类人群，省掉湖到仓的二次搬运"]
+      ]
+    },
+    {
+      "title": "自托管（自有硬件 / IaaS）vs 云原生服务 / SaaS",
+      "section": "sec_introduction_cloud_tradeoffs",
+      "headers": ["对比维度", "自托管（本地或 IaaS 虚机）", "云原生托管服务 / SaaS"],
+      "rows": [
+        ["适用负载特征", "负载平稳可预测，且团队已熟练掌握运维", "交互分析等波峰波谷剧烈波动，或团队缺运维经验"],
+        ["可观测与排障", "可直连 OS 查服务器日志、性能指标和系统调用", "底层黑盒化，往往只能通过厂商 API 与工单排查"],
+        ["定制与控制权", "可针对自身负载深度调优参数甚至魔改开源代码", "缺功能只能等供应商排期，停服涨价只能被动接受"],
+        ["容量与成本重心", "按峰值提前买盘买机器（传统容量规划）", "按量计费免买盘，但需做财务成本优化与配额管理"],
+        ["迁移退出风险", "可迁移到同协议其它主机，锁定风险较低", "无兼容标准 API 时极易陷入供应商锁定"]
+      ]
+    },
+    {
+      "title": "云计算 vs 超级计算（HPC）",
+      "section": "id17",
+      "headers": ["对比维度", "超级计算（HPC）", "云计算"],
+      "rows": [
+        ["典型负载", "天气预报、气候建模、分子动力学、偏微分方程求解", "长期在线服务、业务数据系统与多租户应用"],
+        ["故障处置策略", "定期落盘做检查点；节点坏了可停掉整集群，修好后从检查点重算", "必须持续响应请求，单机/机房坏了由其余节点接管不停服"],
+        ["节点间通信", "共享内存与 RDMA，前提是系统用户彼此高度信任", "常规 IP/以太网 Clos 拓扑，配合虚拟机隔离、加密和认证防互不信任租户"],
+        ["网络与地理", "专用多维网格或环面拓扑，假定节点紧邻在同一机房", "通用 Clos 提供高对分带宽，节点可分散在多个地理大区"]
+      ]
+    }
+  ],
+  "pitfalls": [
+    {
+      "myth": "HTAP 数据库号称既能跑事务又能做分析，以后再也不需要 ETL 和数据仓库了。",
+      "truth": "很多 HTAP 内部仍是一个 OLTP 引擎加一个分析引擎的封装；更重要的是，企业推行一微服务一库后会有几百个独立事务库，只有统一数据仓库能把它们拼进同一条分析 SQL，HTAP 只能服务单库内既读大表又改单行的场景。",
+      "section": "sec_introduction_dwh"
+    },
+    {
+      "myth": "一个系统是不是“记录系统”，取决于你选用了 PostgreSQL 还是 Redis。",
+      "truth": "数据库产品本身不决定角色，完全取决于应用怎么用它。存入权威新数据的主库就是记录系统，而用来加速读取或做分析的索引、缓存与数仓哪怕同样用 PostgreSQL 搭建，也依然属于衍生数据。",
+      "section": "sec_introduction_derived"
+    },
+    {
+      "myth": "上了全托管云服务，用按量计费就彻底不需要运维人员和容量规划了。",
+      "truth": "按量计费只是消除了“算好几年买几块硬盘”的物理容量规划，但云端配额上限、跨云服务的手工集成、应用安全、慢请求排查仍需运维，只是工作变成了财务规划和成本优化。",
+      "section": "sec_introduction_operations"
+    },
+    {
+      "myth": "“云原生”的意思就是把本地跑的 MySQL 打包成容器或直接装上云虚拟机跑。",
+      "truth": "跑在云虚机和 EBS 虚拟块设备上仍是传统盘式架构，既要承担 4 KiB 块模拟损耗，每次 I/O 还被网络波动牵连。真正的云原生会绕开虚拟块设备，直接基于 S3 等对象存储设计存算分离架构。",
+      "section": "sec_introduction_storage_compute"
+    },
+    {
+      "myth": "分布式系统节点更多、微服务拆得越细，系统整体性能就一定更快更先进。",
+      "truth": "跨网调用比进程内函数慢几个数量级，单机单线程有时能轻松胜过上百核集群；而微服务主要用来换取大公司多团队互不阻塞，小团队拆出太多服务只会背上联调、K8s 和 API 演化的沉重代价。",
+      "section": "sec_introduction_microservices"
+    },
+    {
+      "myth": "数据反正便宜，先全存进数据湖里总有一天用得上，顶多花点对象存储月租费。",
+      "truth": "真实存储成本远不止 S3 账单，还要算入数据泄露后的法律赔偿与声誉损毁、违反 GDPR/CCPA 的罚款，以及敏感位置或 IP 日志被政府强索时给用户带来的人身安全危险；有时最安全的架构是不存。",
+      "section": "sec_introduction_compliance"
+    }
+  ],
+  "quiz": [
+    {
+      "q": "某大型零售公司为了统一管理线上商城、线下门店 POS、仓库盘点和车队路线，用微服务建了 40 多个各自独立的数据库。现在运营团队要出“各门店当月促销对婴儿食品销量的连带拉动”日报，为什么不能直接连生产库跑 SQL？",
+      "options": [
+        "数据散落在不同数据孤岛里难以用一条 SQL 合并，且重聚合查询会抢占线上资源、甚至受隔离网络与安全策略限制",
+        "因为 OLTP 数据库的 SQL 语言在语法上不支持 SUM 和 COUNT 等聚合关键字",
+        "因为零售交易数据通常超过 PB 级别，而单台 OLTP 服务器连 GB 级都存不下",
+        "因为业务分析师只能写 Python 脚本，无法阅读任何关系数据库表结构"
+      ],
+      "answer": 0,
+      "explain": "直接让分析师查多个 OLTP 库会撞上四大障碍：数据散落形成数据孤岛难跨库 JOIN、OLTP 规范化模式不利于扫描聚合、大查询会拖慢正在买单的线上用户、生产库常放在严控访问的隔离网络中。B 错在 SQL 原生支持聚合（早期同库两用）；C 错在 OLTP 常见规模是 GB 到 TB；D 错在业务分析师主要工具正是 SQL 和 BI。",
+      "section": "sec_introduction_dwh"
+    },
+    {
+      "q": "一家金融科技公司想在信用卡刷卡请求进入的瞬间，一边低延迟更新账户余额，一边立刻扫描该账户近半年消费模式识别盗刷。下列哪种方案最贴合这项需求？",
+      "options": [
+        "等每天凌晨批处理跑完 ETL 写入数据湖后，再决定昨天那笔交易要不要放行",
+        "把全部账单记录发给业务分析师，让他们在 Tableau 里人工筛查",
+        "采用支持同一应用内兼具点写与扫描分析的 HTAP 系统（或配秒级流处理），而非指望常规 T+1 数仓",
+        "关掉所有关系约束，改用本地静态电子表格存储实时刷卡流水"
+      ],
+      "answer": 2,
+      "explain": "欺诈检测正是书中举出的典型 HTAP 适用场景（或依赖毫秒/秒级流处理）：需要在同一个应用流程里既做低延迟读写记录，又扫描大范围历史特征。T+1 日跑数据仓库和人工看 BI 报表（A、B）完全满足不了刷卡瞬间的风控时效。",
+      "section": "sec_introduction_dwh"
+    },
+    {
+      "q": "一家电商的机器学习团队要把用户评论文本、商品照片、稀疏点击矩阵与 PostgreSQL 订单流水一起喂给推荐算法。他们为什么往往不直接把全部训练数据塞进传统关系型数据仓库，而是偏爱数据湖？",
+      "options": [
+        "数据仓库只能存固定长度的数值，完全不支持任何字符串字段",
+        "数据湖基于对象存储更便宜，且不强制统一关系模式，能按“寿司原则”保留非结构化与矩阵原始文件供 pandas/Spark 直接加工",
+        "数据仓库必须每分钟清空一次数据，没法保存超过一周的历史订单",
+        "因为 GDPR 明确禁止在任何关系型数据库里运行机器学习训练代码"
+      ],
+      "answer": 1,
+      "explain": "传统关系型数据仓库强迫转换成固定表模式，对特征工程、NLP 评论、图片和稀疏矩阵极不顺手，成本也高。数据湖把文件按原始形态（寿司原则）廉价存在 S3 等对象存储中，刚好对接数据科学家习惯的 pandas、scikit-learn、R 和 Spark。",
+      "section": "from-data-warehouse-to-data-lake"
+    },
+    {
+      "q": "同一份用户资料，主站先写入 PostgreSQL，随后通过变更同步进 Elasticsearch 供关键字检索，又落进 Redis 缓存加速首页读取，最后每天同步到 Snowflake 做报表。在这套架构里，哪一个属于记录系统？",
+      "options": [
+        "Elasticsearch，因为它的全文检索查询速度最快",
+        "Snowflake，因为它保存的数据历史最全、总容量最大",
+        "Redis，因为大多数线上读请求最先打到的是缓存",
+        "PostgreSQL，因为新修改最先权威落盘到这里，其余三个系统数据失真或丢失时都要以它为准重建"
+      ],
+      "answer": 3,
+      "explain": "记录系统（权威数据源）与衍生数据系统的划分不看软件名号，而看数据流中的地位：用户输入最先写入的 PostgreSQL 是唯一真相；搜索索引、缓存和数仓都是从它衍生出来的冗余视角，删掉或不一致时均应从权威源重建。",
+      "section": "sec_introduction_derived"
+    },
+    {
+      "q": "一位创业团队负责人正在评估：数据系统到底是自己在 IaaS 虚拟机上部署开源软件，还是直接买全托管云原生服务？依据第 1 章的分析，以下哪种情况最明显倾向于“自建/自托管”？",
+      "options": [
+        "团队里没人懂这套数据库运维，而且每天白天流量是夜里的二十倍",
+        "公司希望彻底避免使用开源软件，完全依靠专有 SaaS API 快速拼装功能",
+        "核心业务负载非常平稳好预测，团队正好有精通该数据库内部调优和排查的资深工程师",
+        "公司想使用一种只需按调用时长付费、冷启动一两秒也无所谓的偶发定时任务"
+      ],
+      "answer": 2,
+      "explain": "云服务最值钱的场景是“负载波动大（不浪费闲置峰值机器）”和“团队不会运维新系统”；相反，如果团队对系统运维驾轻就熟且负载平稳可控，自己买机或自托管通常成本更低，还能深入查看 OS 日志和做针对性调优。",
+      "section": "sec_introduction_cloud_tradeoffs"
+    },
+    {
+      "q": "从 IaaS 虚拟机（挂 EBS 这类虚拟块设备跑传统数据库）迁移到真正的云原生数据库架构，为什么要刻意绕开虚拟块设备，转而采用存储与计算分离？",
+      "options": [
+        "虚拟块设备每块只有 4 KiB 且每次 I/O 实质上都是网络调用，模拟开销大、极受网络抖动拖累；直接基于对象存储等专用服务解耦后更可靠且算力可独立伸缩",
+        "虚拟块设备在虚拟机断电后会立刻永久销毁所有数据，无法重新挂载",
+        "对象存储支持 POSIX 随机字节覆写，延迟比本地内存条还要低",
+        "云原生数据库完全不需要走网络传输数据，计算节点能直接插物理硬盘"
+      ],
+      "answer": 0,
+      "explain": "虚机本地盘确会随故障或缩容丢失，而 EBS 等虚拟磁盘虽可跨实例重挂（B 错），但它模拟 4 KiB 块设备会带来额外开销并让每次 I/O 都成为敏感的网络调用。云原生把小更新交给专有服务、大块落入对象存储实现存算分离（但数据仍需跨网传输，D 错），既免了块模拟税，也让计算层弹性十足。",
+      "section": "sec_introduction_storage_compute"
+    },
+    {
+      "q": "采用按量计费的云存储与无服务器算力后，一家公司的运维团队感叹“终于不用再操心买几块硬盘了，但工作一点没少”。云时代运维的重点转移到了哪里？",
+      "options": [
+        "只需要每天给物理服务器机房更换损坏的硬盘和电源",
+        "关闭所有监控系统，因为多租户平台不允许客户端收集自己的性能指标",
+        "完全退出所有生产事故处理，把代码漏洞和安全责任全部转嫁给云供应商",
+        "转向最合适的云服务选型、各服务间的手工集成、云配额规划、成本优化以及应用层排障与安全"
+      ],
+      "answer": 3,
+      "explain": "传统单机扩容、换盘（A）被云抽象掉了，但容量规划变成了财务/成本优化，必须提前防撞服务配额、自己想办法粘合缺少标准接口的云服务，并且应用依赖安全、交互排障和性能根因定位（B、C 错）一刻也外包不出去。",
+      "section": "sec_introduction_operations"
+    },
+    {
+      "q": "一名 12 人的初创团队准备开发一款日常记账 SaaS，预估未来一年总数据量不到 50 GB。技术合伙人提议一开始就拆成 15 个微服务，每个配独立分布式数据库和 Kafka。这最可能踩进什么坑？",
+      "options": [
+        "单台现代机器绝对装不下 50 GB 数据，必须尽早分库分表",
+        "团队协调本就简单，提前拆微服务却引入 K8s 运维、跨网失败、联调困难和跨库一致性重担，纯粹得不偿失",
+        "因为微服务架构下绝不允许使用 HTTP 或 gRPC 协议对外通信",
+        "分布式数据库天生比单机 SQLite/DuckDB 更便宜、更省代码"
+      ],
+      "answer": 1,
+      "explain": "本章强调：只要单机能扛住，单节点方案永远比分布式更简单便宜；微服务的本质是用技术拆分解决大公司多团队的沟通协作问题。只有 12 人的小团队过早拆微服务，只会凭空背上基础设施、测试和分布式事务/一致性的巨额开销。",
+      "section": "sec_introduction_microservices"
+    },
+    {
+      "q": "为什么说“无服务器（Serverless / FaaS）”这个名字容易误导工程师，它真实的适用边界在哪里？",
+      "options": [
+        "因为它完全运行在客户端浏览器里，云厂商机房里根本没有物理服务器",
+        "因为它只允许用来部署静态 HTML，不能执行任何后台数据库操作",
+        "因为程序确实仍跑在某台云服务器上（只是可能随时换台），按实际运行时间计费，但要承受运行时限制、时长上限和首次冷启动慢",
+        "因为它要求用户必须提前包年包月预购固定数量的虚拟机实例"
+      ],
+      "answer": 2,
+      "explain": "无服务器依然跑在物理服务器上，只是把启停机器的调度隐藏掉并按量计费。换取这种省心与弹性付费的代价，是函数通常受限于运行环境、最大执行时长，以及闲置后首次调用的冷启动延迟。",
+      "section": "sec_introduction_microservices"
+    },
+    {
+      "q": "对比高性能计算（HPC/超算）与面向大众的在线云数据系统，为什么超算集群能直接采用“节点坏了就停掉全集群、修好后从检查点重算”的粗暴容错，而云服务却不行？",
+      "options": [
+        "因为超算通常跑大型批处理科学仿真作业，重在吞吐效率且可容忍中断；而在线云服务必须持续高可用地响应外部请求",
+        "因为超算节点之间不能通过网络相连，只能靠人工插拔 U 盘同步",
+        "因为云计算根本不支持写磁盘检查点，哪怕批处理任务也必须全部放内存",
+        "因为超级计算机硬件从不发生损坏，只在软件升级时才会停机"
+      ],
+      "answer": 0,
+      "explain": "超算主攻气象、分子动力学等密集计算批任务，可以按检查点暂停整集群修复后再续算；而云上的交易、社交和业务服务面向真实在线用户，几分钟全局停服就会造成严重业务损失，必须在个别节点挂掉时由冗余节点自动接管。",
+      "section": "id17"
+    },
+    {
+      "q": "某数据平台严格采用仅追加（不可变）事件日志记录全部用户操作，并以此定期重算推荐模型。收到一位欧盟用户依据 GDPR 发来的“被遗忘权”删除请求时，工程上最大的冲突出在哪里？",
+      "options": [
+        "GDPR 规定所有欧洲用户的数据必须永久存放在美国境内，不允许被删除",
+        "删除请求只对记录系统有效，数据湖和机器学习模型天然豁免隐私法规",
+        "法律明确要求必须选用某种特定的开源数据库才算“符合 GDPR”",
+        "被遗忘权要求彻底删去个人数据，而不可变日志本不设计成可从中间挖删记录，且该数据已散落进模型和衍生数据集里"
+      ],
+      "answer": 3,
+      "explain": "GDPR 的被遗忘权直接挑战不可变日志与多级衍生数据的底层范式：日志本身不许改写中间片段，数据又经由管道进驻了数据湖与训练好的 ML 模型，怎么干净擦除尚无现成通用解法；同时 GDPR 有意只提原则而不指定具体产品（C 错）。",
+      "section": "sec_introduction_compliance"
+    },
+    {
+      "q": "初创 App 的后台顺便收集了用户每次打开软件时的精确 GPS 坐标和历史 IP，产品团队认为“反正 S3 存储便宜，先存着以后做大数据分析用”。从第 1 章的数据最小化视角看，这种做法忽视了什么？",
+      "options": [
+        "对象存储一旦存入位置坐标就会立刻触发块设备 4 KiB 写放大导致机器崩溃",
+        "存储成本不止云账单，还包含泄露赔付、违规罚款以及被司法强索时危及用户真实安全的风险，不必要的数据不该存",
+        "IP 地址属于计算密集型数据，只能放进超算中心而不能存进云服务",
+        "按照“寿司原则”，只有经过特征工程清洗的数据才允许存进对象存储"
+      ],
+      "answer": 1,
+      "explain": "数据最小化（Datensparsamkeit）主张只为明确目的采集必要数据、到期即删，与“先囤着总有用的”大数据口号针锋相对。算上攻击泄露责任、GDPR 罚款以及在特定法域下暴露敏感行踪（如诊所位置或历史 IP）对用户带来的危险，删掉不必要数据往往是最理性的风控。",
+      "section": "sec_introduction_compliance"
+    }
+  ],
+  "flashcards": [
+    {
+      "front": "数据密集型应用与计算密集型应用的核心区别是什么？",
+      "back": "计算密集型难在把超大算力并行化；数据密集型难在海量数据怎么存、怎么处理、如何管理变更，并在故障与并发下保住一致性与高可用。",
+      "section": "sec_introduction_analytics"
+    },
+    {
+      "front": "OLTP 和 OLAP 在主要读写模式和查询自由度上有什么区别？",
+      "back": "OLTP 以低延迟按主键点查询和单条增删改为主，只跑应用预定义好的固定查询；OLAP 以扫描聚合大量历史记录为主，允许分析师随时手写任意 SQL。",
+      "section": "sec_introduction_oltp"
+    },
+    {
+      "front": "为什么企业不让分析师直接查询线上的 OLTP 数据库？",
+      "back": "四点原因：跨多个业务库的数据孤岛难合并、OLTP 表模式不适合聚合扫描、重分析查询会拖慢线上用户、出于安全合规 OLTP 常在隔离网络中。",
+      "section": "sec_introduction_dwh"
+    },
+    {
+      "front": "什么是“产品分析（实时分析）”？代表系统有哪些？",
+      "back": "专攻聚合海量记录的分析型负载，但直接嵌在面向外部用户的产品界面里要求极低延迟，代表系统有 Apache Pinot、Apache Druid 和 ClickHouse。",
+      "section": "sec_introduction_oltp"
+    },
+    {
+      "front": "HTAP 已经可以在一个系统里既做事务又做分析，为什么还是取代不了数据仓库？",
+      "back": "一来多数 HTAP 内部仍是两套系统拼装；二来微服务提倡一服务一库会拆出几百个事务库，而企业需要把全部来源汇总到同一座数仓里才能做跨系统联合分析。",
+      "section": "sec_introduction_dwh"
+    },
+    {
+      "front": "数据湖里常说的“寿司原则（sushi principle）”是什么意思？",
+      "back": "“原始数据更好”：数据管道先按事务系统产出的原始形态存入廉价对象存储，不预先转死成某种关系模式，让不同消费者各自按需转换（如数据科学家做 ML 特征工程）。",
+      "section": "from-data-warehouse-to-data-lake"
+    },
+    {
+      "front": "什么是数据湖仓（Data Lakehouse）？",
+      "back": "不在数据湖外再搬进独立数仓，而是在对象存储原始文件之上加元数据模式层与查询执行引擎（如 Hive、Spark SQL、Trino），在同一份数据上并跑 SQL 分析与 ML 任务。",
+      "section": "from-data-warehouse-to-data-lake"
+    },
+    {
+      "front": "什么是反向 ETL（Reverse ETL）和数据产品？",
+      "back": "把分析系统算出的成果回输给线上事务系统叫反向 ETL；其中真正投入业务或面向最终用户产生价值的模型、推荐或评分产出叫数据产品。",
+      "section": "beyond-the-data-lake"
+    },
+    {
+      "front": "怎么区分一个数据库在架构中是“记录系统”还是“衍生数据系统”？",
+      "back": "不看用了哪款数据库软件，而看它的用途：新写入最先权威落地、作为唯一真相的是记录系统；由源数据转换而来、丢了能重建（如缓存、索引、数仓）的是衍生数据。",
+      "section": "sec_introduction_derived"
+    },
+    {
+      "front": "云服务最致命的工程缺点是什么？什么是供应商锁定？",
+      "back": "最缺控制权：看不到底层系统日志和指标，缺功能不能自改，涨价或停服只能接受；若缺少兼容标准 API 导致迁移成本极高，就会陷入供应商锁定。",
+      "section": "sec_introduction_cloud_tradeoffs"
+    },
+    {
+      "front": "为什么云原生数据库通常要避开云主机本地盘和 EBS 这类虚拟块设备？",
+      "back": "本地盘在机器故障或换规格缩容时会丢；虚拟块设备模拟 4 KiB 块会引入额外开销，且每次 I/O 本质都是网络调用，易受网络抖动拖垮。",
+      "section": "sec_introduction_storage_compute"
+    },
+    {
+      "front": "云原生架构里的“存储与计算分离”在数据层通常怎么做？",
+      "back": "因为 S3 等对象存储适合存放百 KB 到 GB 级大文件而单行记录太小，云数据库常拆成独立服务管理小值更新，再把成批大块刷进对象存储，计算节点即可独立扩缩。",
+      "section": "sec_introduction_storage_compute"
+    },
+    {
+      "front": "多租户（Multitenancy）架构的核心收益与工程挑战各是什么？",
+      "back": "多客户共享同一套硬件能大幅拉高利用率并方便伸缩，但必须通过周密隔离与限流防止一个客户的突发负载或漏洞干扰其他租户的性能与数据安全。",
+      "section": "sec_introduction_storage_compute"
+    },
+    {
+      "front": "云时代按量计费给运维角色带来了哪两项“句式转换”？",
+      "back": "容量规划变成了财务规划（不必提前估算买盘，但要严控浪费和配额），性能优化变成了成本优化（省资源就是省账单）。",
+      "section": "sec_introduction_operations"
+    },
+    {
+      "front": "除了容错、可伸缩和低延迟，第 1 章还列了哪些采用分布式系统的现实理由？",
+      "back": "产品天生由多设备交互构成、云服务间跨网调数据、云上按波峰波谷弹性扩缩、混用 GPU/大磁盘等专用硬件、满足数据驻留法规，以及挑可再生能源富余时段跑作业的低碳可持续性。",
+      "section": "sec_introduction_distributed"
+    },
+    {
+      "front": "单机能做完的事为什么尽量不要分布式化？",
+      "back": "跨网请求随时会超时失败且不敢随意重试，网络调用比进程内函数慢几个数量级，排查靠可观测性追踪复杂，跨服务一致也失去单机事务护栏；现代单节点配合 DuckDB/SQLite 已足够应付很多负载。",
+      "section": "sec_introduction_dist_sys_problems"
+    },
+    {
+      "front": "微服务的真正价值在于解决什么问题？为什么服务间通常不共享数据库？",
+      "back": "它本质是用技术拆分解耦不同团队间的协调障碍，适合大公司；服务各自独占数据库是为了防止表结构泄露成耦合 API 改不动，也避免一个服务的慢查询拖慢别家。",
+      "section": "sec_introduction_microservices"
+    },
+    {
+      "front": "什么是无服务器（Serverless / FaaS）？它有什么隐藏限制？",
+      "back": "云商按请求自动分配释放执行资源、只按实际代码运行时间付费的模式（底层仍有服务器）；限制在于有运行时与最大执行时长约束，且初次触发易出现冷启动延迟。",
+      "section": "sec_introduction_microservices"
+    },
+    {
+      "front": "为什么 GDPR 赋予的“被遗忘权”让许多现代数据架构感到棘手？",
+      "back": "因为许多系统依赖仅追加不可变日志，且原始记录常早已流经 ETL 拷贝进了数据湖和训练好的机器学习模型里，很难精准从中间擦除特定用户的全部痕迹。",
+      "section": "sec_introduction_compliance"
+    },
+    {
+      "front": "什么是数据最小化（Datensparsamkeit）？为什么说某些数据不存比存更划算？",
+      "back": "只为明确目的采集必要信息、过期即删。算上泄露赔偿、GDPR 罚款以及被司法强索给用户带来人身安全危险后，不必要的数据越少越安全，也与“全存下来以后有用”相反。",
+      "section": "sec_introduction_compliance"
+    }
+  ],
+  "systems": [
+    { "name": "MySQL / PostgreSQL / MongoDB", "role": "既能自托管也能云托管的主流 OLTP 数据库，也是书中最常对照的事务与记录系统基准" },
+    { "name": "Apache Pinot / Druid / ClickHouse", "role": "面向产品分析（实时分析）的低延迟聚合系统，将 OLAP 能力直接嵌入面向用户的产品中" },
+    { "name": "Snowflake / Google BigQuery / Azure Synapse Analytics", "role": "代表性云原生数据仓库与 OLAP 系统，其中 Snowflake 直接建立在 Amazon S3 对象存储之上" },
+    { "name": "Fivetran / Singer / AirByte", "role": "面向外部 SaaS API 的专业数据连接器服务，帮助把 CRM、支付等外部数据通过 ETL 汇入数仓" },
+    { "name": "Apache Hive / Spark SQL / Presto / Trino", "role": "直接在对象存储数据湖文件上附加元数据层、执行 SQL 查询的数据湖仓（lakehouse）计算引擎" },
+    { "name": "pandas / scikit-learn / R / Apache Spark", "role": "数据科学家偏爱的数据分析与机器学习工具栈，推动了保留原始文件形态的数据湖流行" },
+    { "name": "TFX / Kubeflow / MLflow", "role": "支撑反向 ETL、把分析侧训练出的机器学习模型部署回生产事务系统的数据产品工具" },
+    { "name": "AWS Aurora / Azure SQL DB Hyperscale / Google Cloud Spanner", "role": "生于云环境的原生 OLTP 系统，利用存算分离与云服务分层突破单机盘式架构限制" },
+    { "name": "Amazon S3 / Azure Blob Storage / Cloudflare R2", "role": "云原生对象存储服务，以受限大文件 API 隐藏底层机器故障，成为数据湖与存算分离的基石" },
+    { "name": "Amazon EBS / Azure 托管磁盘 / Google Cloud 持久磁盘", "role": "模拟 4 KiB 块设备的网络虚拟磁盘服务，兼容老式磁盘软件但带有网络 I/O 敏感与模拟开销" },
+    { "name": "OpenTelemetry / Zipkin / Jaeger", "role": "分布式可观测性与链路追踪工具，记录跨服务请求路径与各跳耗时以排查慢问题" },
+    { "name": "DuckDB / SQLite / KùzuDB", "role": "证明现代强硬件下大量工作负载无需盲目分布式化的代表性轻量单节点嵌入式数据库" },
+    { "name": "Kubernetes / OpenAPI / gRPC", "role": "分别用于管理大量微服务容器基础设施的编排框架，以及缓解服务 API 演进破坏的接口描述标准" }
+  ],
+  "demoIdeas": [
+    {
+      "title": "记录系统与衍生数据流向拓扑图",
+      "section": "sec_introduction_derived",
+      "description": "让用户切换“同一批产品角色”：例如把 PostgreSQL 设为主库（记录系统），右侧连出 Redis 缓存、Elasticsearch 搜索、Kafka 事件流和 Snowflake 仓库，模拟修改主库一条商品价格或用户执行 GDPR 删除请求时，直观高亮哪些衍生系统必须重算、哪些不可变日志和模型节点会卡住删除。"
+    },
+    {
+      "title": "交互式云服务 vs 自托管成本与延迟模拟器",
+      "section": "sec_introduction_cloud_tradeoffs",
+      "description": "提供两个滑块：“负载波峰/均值比”和“团队运维熟练度”，并给出“采用 EBS 虚拟块设备”与“存算分离 + 对象存储”选项，动态对比按峰值买固定实例的闲置浪费、云按量计费的弹性账单曲线，以及网络抖动对块设备 I/O 的放大冲击。"
+    },
+    {
+      "title": "小团队 vs 大公司微服务拆分收益拐点测算",
+      "section": "sec_introduction_microservices",
+      "description": "让读者调整“工程师团队人数”与“拆出的独立服务数”，直观对比研发独立发布提速与多服务带来的 K8s 部署负担、跨网重试、分布式一致性与跨服务联调开销，标出“过了多少团队规模拆微服务才开始划算”的平衡区间。"
+    }
+  ]
+}

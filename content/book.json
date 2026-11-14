@@ -1,0 +1,638 @@
+{
+  "title": "设计数据密集型应用（第二版）",
+  "titleEn": "Designing Data-Intensive Applications, Second Edition",
+  "authors": "Martin Kleppmann、Chris Riccomini（中文译本：冯若航 / Vonng 等）",
+  "intro": "如果应用的主要挑战来自数据量、数据复杂度或数据变化速度，它就是数据密集型应用。这本书不教某一个数据库或框架的 API，也不堆砌枯燥理论，而是讲清楚现代数据系统底层的核心算法、设计原则和取舍逻辑。全书从单机数据模型与存储引擎出发，一路讲到分布式复制、分片、事务、一致性与共识，最后落脚于批处理、流处理以及工程伦理。读完后，你会建立一套判断工具优劣、组合不同组件、排查棘手故障的清晰框架。",
+  "audience": [
+    "开发服务器端或后端数据系统的软件工程师（Web 应用、移动应用后端、物联网数据服务等）。",
+    "需要做技术选型和架构拍板的架构师，以及仍然写代码的技术管理者。",
+    "无法自己选型、但想看懂现有数据库长处与短板的工程师，方便更快调优和排障。",
+    "有 Web 开发和关系数据库（SQL）基础、对大型在线服务底层原理有好奇心的开发者。"
+  ],
+  "scope": [
+    "讲原则、算法与权衡：深入存储引擎、编码、复制、分片、事务、共识、批处理和流处理的底层机制，讨论不同产品为什么做出不同的取舍。",
+    "不讲具体工具的安装和 API 用法：那些看官方文档就够了，本书关注跨版本、跨产品依然成立的基础规律。",
+    "不涵盖部署细节、日常运维、安全攻防和合规管理流程（隐私法规与工程伦理除外）：这些主题同样重要，但更适合专门的著作。",
+    "尽量避开“大数据”这类模糊的流行词，改用单机 vs 分布式、在线交互 vs 离线批处理、记录系统 vs 衍生数据等更精确的区分。",
+    "偏好自由与开源软件（FOSS），因为能直接读改源码；同时也会平等分析有代表性的闭源系统、云服务和公司内部论文系统。"
+  ],
+  "howToRead": "全书分三部分层层递进：第一部分（第 1～5 章）打单机基础，讲架构权衡、非功能需求、数据模型、存储检索和编码演化；第二部分（第 6～10 章）把数据放到多台机器上，直面复制、分片、事务、网络时钟故障和共识难题；第三部分（第 11～14 章）跳出单一数据库，讲如何用批处理和流处理把多个系统拼成可靠整体，最后讨论技术对社会的影响。学习时建议按“30 秒速览建地图 → 5 分钟要点挑重点 → 深读笔记配合交互演示啃难点 → 自测与卡片检验”的节奏推进，遇到不熟的术语随时点虚线词看卡片或切到知识图谱看前后关联。",
+  "prefaceNotes": "后端开发经常被一堆时髦词轰炸：NoSQL、分片、最终一致性、ACID、CAP、云原生、流处理。热词背后真正的驱动力其实很明确：互联网公司面对海量流量被迫造新轮子、企业需要更快迭代模型、开源软件取代昂贵商业库、CPU 单核主频见顶转向多核与多机并行、云基础设施让小团队也能搭跨地域系统、用户对停机越来越零容忍。\n\n### 为什么重概念轻产品\n\n产品每年都在换代，但底层约束几十年不变。与其背某个数据库的配置参数，不如弄懂它**为什么**这样设计、靠什么换什么。书里会带你拆解生产验证过的系统内部结构，训练出一种底层直觉：看清某项技术适合什么负载、哪里是它的边界、多工具拼在一起时问题会出在哪。\n\n### 怎么看待“过早优化”和“大数据”\n\n有人说“你又不是谷歌或亚马逊，直接上关系数据库别折腾”。这话有一半对：盲目追高并发确实会带来不必要的复杂度，把架构锁死。但选错工具、不了解当前工具的局限同样危险，而且关系数据库虽强，也绝非数据处理的唯一答案。\n\n书里刻意少用“大数据”这种含义模糊的词，而是用**单节点 vs 分布式**、**在线（OLTP）vs 离线/分析（OLAP）**、**记录系统 vs 衍生数据**这样边界更清晰的词汇来讨论问题。\n\n### 延伸阅读说明\n\n原书每章末尾都有大量原始论文、工程博客和源码讨论链接，是进一步深挖某个细节的最好起点。",
+  "parts": [
+    {
+      "id": "part-i",
+      "num": "I",
+      "title": "数据系统基础",
+      "titleEn": "Foundations of Data Systems",
+      "summary": "前五章打下数据系统的底层基础。无论系统跑在一台机器还是一个集群上，这些概念都适用：怎样平衡业务、云架构与法规要求，怎样用指标定义可靠性、可伸缩性和可维护性，数据模型与查询语言如何影响应用表达，存储引擎如何在磁盘和内存里排布字节，以及数据格式怎样在代码持续升级时保持前后兼容。",
+      "notes": "第一部分关注所有数据系统的底层基石，不管单机还是分布式都绕不开：\n\n1. **第 1 章** 建立全局视角，讨论事务与分析、云服务与自托管、单机与分布式，以及法律合规带来的架构约束。\n2. **第 2 章** 把“好用、稳定、好改”翻译成可度量的指标，讲清楚延迟分位数、容错、伸缩方式和系统复杂度管理。\n3. **第 3 章** 对比程序员最直观能感受到的差异——关系、文档、图、事件溯源和数据框等数据模型与查询语言。\n4. **第 4 章** 钻进存储引擎内部，看清 LSM 树、B 树、列式存储和全文/向量索引在读写和磁盘布局上的根本取舍。\n5. **第 5 章** 解决“数据比代码活得更久”的问题，对比编码格式和跨数据库、服务、消息流的模式演化策略。\n\n打好这五章的基础后，[第二部分](#/part-ii)会把场景扩展到多台机器。",
+      "chapters": ["ch1", "ch2", "ch3", "ch4", "ch5"],
+      "chapterRoles": {
+        "ch1": "建立选型总框架：分析 vs 事务、云 vs 自建、分布式 vs 单机、合规边界",
+        "ch2": "学会用精确指标和原则描述可靠性、可伸缩性与可维护性",
+        "ch3": "比较关系、文档、图、事件和数据框等数据模型，决定怎么表达数据",
+        "ch4": "看懂 LSM 树、B 树、列式存储和各类索引的磁盘布局与读写代价",
+        "ch5": "掌握二进制编码与模式演化，确保服务和存储滚动升级不断裂"
+      }
+    },
+    {
+      "id": "part-ii",
+      "num": "II",
+      "title": "分布式数据",
+      "titleEn": "Distributed Data",
+      "summary": "进入多台机器协作的世界。当单机装不下全部数据、扛不住读写压力，或者需要跨故障域保持高可用和低延迟时，数据必须分布到多个节点。本部分重点剖析无共享架构下复制、分片、事务并发控制、网络与时钟的不可靠本质，以及线性一致性和分布式共识如何在这片混乱中守住正确性底线。",
+      "notes": "为什么把数据放到多台机器上？通常有三个原因：**可伸缩性**（单机装不下或算不动）、**容错与高可用**（坏了一台或一个机房还能继续服务）、**降低延迟**（让全球用户访问地理上更近的数据中心）。\n\n### 三种硬件扩展架构\n\n- **共享内存架构**（纵向扩展）：买更贵的机器，多颗 CPU 共享内存和磁盘。问题是成本远超线性增长，多核间受 NUMA（非均匀内存访问）影响仍要分区，且依然局限于单一机房。\n- **共享磁盘架构**：多台机器各自带 CPU 和内存，通过高速网络（NAS/SAN）连到共享磁盘阵列。某些数据仓库采用这种模式，但磁盘锁和争用限制了扩展上限。\n- **无共享架构**（横向扩展）：本部分的主角。每个节点用自己的 CPU、内存和磁盘，完全靠普通网络软件协作。它性价比高、能跨地域容灾，但把分布式复杂度直接暴露给了系统和开发者。\n\n### 分布式数据的两个基本动作\n\n- **复制（第 6 章）**：多份副本分散在不同节点，提供冗余和高读吞吐。\n- **分片（第 7 章）**：把大库切成小块分到不同节点，分摊容量和写入压力。两者在生产系统里往往同时使用。\n\n紧接着，**第 8 章** 讨论单机与分布式事务如何在并发和半途故障中保住一致性；**第 9 章** 揭露不可靠网络、异步时钟偏差和进程暂停会怎样打破常见直觉；**第 10 章** 介绍线性一致性和共识算法（Raft、Paxos 等），看清强一致性的能力边界与代价。",
+      "chapters": ["ch6", "ch7", "ch8", "ch9", "ch10"],
+      "chapterRoles": {
+        "ch6": "多副本如何同步更新，以及主从、多主、无主下的延迟与冲突处理",
+        "ch7": "大数据集如何切分到多节点，以及热点、再平衡和二级索引难题",
+        "ch8": "并发执行下会出现哪些读/写异常，以及弱隔离、2PL、SSI 和 2PC 的代价",
+        "ch9": "认清部分失效、无界延迟、时钟漂移和 GC 暂停如何击垮天真假设",
+        "ch10": "用逻辑时钟、线性一致性和共识算法在不可靠网络上建立可靠秩序"
+      }
+    },
+    {
+      "id": "part-iii",
+      "num": "III",
+      "title": "衍生数据",
+      "titleEn": "Derived Data",
+      "summary": "真实应用往往不止用一个数据库，而是把存储、缓存、搜索索引、分析仓库和推荐模型组合在一起。本部分提出全书最核心的区分——记录系统（权威数据源）与衍生数据系统（可由源头重新算出的视图），先讲批处理与流处理怎样把多个异构组件可靠串联，再探索以不可变事件流为中心的应用架构，最后回到工程伦理。",
+      "notes": "没有哪一个数据库能同时做到高吞吐事务写、亚毫秒点查、全文检索、复杂分析和图遍历。现实架构必定是多个专业组件拼装而成的。\n\n### 全部分的核心区分：记录系统 vs 衍生数据系统\n\n- **记录系统（System of record）**：数据的权威版本（source of truth）。新数据先落在这里，每条事实尽量只保存一份规范化拷贝；别的系统跟它对不上时，以它为准。\n- **衍生数据系统（Derived data system）**：从已有数据通过确定性流程转换或算出来的结果，例如缓存、二级索引、反规范化表、物化视图、搜索索引或推荐模型。技术上它算“冗余”，删了也能从源头重算，但它恰恰是高读性能、多视角查询的关键。\n\n多数数据库工具本身并不限定角色，区别全看你的应用怎么用它。顺着数据怎么派生、流向哪里来梳理架构，再复杂的系统也能一眼看清脉络。\n\n### 章节路线\n\n- **第 11 章（批处理）**：从 Unix 管道讲到分布式文件系统、MapReduce 和数据流引擎，理解离线大批量派生数据的可靠性与威力。\n- **第 12 章（流处理）**：把批处理的思想搬到无界事件流上，用基于日志的消息代理、CDC、事件时间窗口和状态检查点实现低延迟衍生。\n- **第 13 章（流式系统的哲学）**：把传统数据库“拆解”成事件日志加各种衍生视图，用端到端正确性保证把各组件严密拼起来。\n- **第 14 章（做正确的事情）**：技术之外的冷静审视——当算法偏见、隐私追踪和监控变成系统副产品，工程师需要守住什么底线。",
+      "chapters": ["ch11", "ch12", "ch13", "ch14"],
+      "chapterRoles": {
+        "ch11": "通过 Unix 哲学、MapReduce 与数据流引擎批量加工权威数据、产出衍生结果",
+        "ch12": "用消息日志、CDC 与事件时间窗口把批处理逻辑实时化到持续流上",
+        "ch13": "把多系统集成抽象为端到端数据流，重新思考“拆解数据库”的架构",
+        "ch14": "审视预测分析、算法偏见、隐私追踪与数据伦理中的工程师责任"
+      }
+    }
+  ],
+  "chapterTitlesEn": {
+    "ch1": "Trade-Offs in Data Systems Architecture",
+    "ch2": "Defining Nonfunctional Requirements",
+    "ch3": "Data Models and Query Languages",
+    "ch4": "Storage and Retrieval",
+    "ch5": "Encoding and Evolution",
+    "ch6": "Replication",
+    "ch7": "Sharding",
+    "ch8": "Transactions",
+    "ch9": "The Trouble with Distributed Systems",
+    "ch10": "Consistency and Consensus",
+    "ch11": "Batch Processing",
+    "ch12": "Stream Processing",
+    "ch13": "A Philosophy of Streaming Systems",
+    "ch14": "Doing the Right Thing"
+  },
+  "glossary": [
+    {
+      "term": "异步",
+      "en": "asynchronous",
+      "conceptId": "asynchronous-replication",
+      "def": "发完请求或消息后不等它做完就继续干别的，也不预设它一定能在多长时间内完成。",
+      "refs": [
+        { "label": "同步复制与异步复制", "href": "#/ch6/sec_replication_sync_async" },
+        { "label": "同步网络与异步网络", "href": "#/ch9/sec_distributed_sync_networks" },
+        { "label": "系统模型与现实", "href": "#/ch9/sec_distributed_system_model" }
+      ]
+    },
+    {
+      "term": "原子",
+      "en": "atomic",
+      "conceptId": "atomicity",
+      "def": "1. 在并发语境下：一个操作看起来像在某个单一瞬间完整生效，其他进程看不到半成品状态（参见隔离性）。2. 在事务语境下：一组写入要么全部提交、要么全部回滚，哪怕中途出故障也一样。",
+      "refs": [
+        { "label": "原子性", "href": "#/ch8/sec_transactions_acid_atomicity" },
+        { "label": "两阶段提交（2PC）", "href": "#/ch8/sec_transactions_2pc" }
+      ]
+    },
+    {
+      "term": "背压",
+      "en": "backpressure",
+      "conceptId": "backpressure",
+      "def": "当接收方处理不过来时，通过信号或阻塞逼迫发送方降速。也叫流量控制（flow control）。",
+      "refs": [
+        { "label": "描述性能（亚稳态故障旁注）", "href": "#/ch2/sec_introduction_percentiles" }
+      ]
+    },
+    {
+      "term": "批处理",
+      "en": "batch process",
+      "conceptId": "batch-processing",
+      "def": "吃进一个大小固定（通常很大）的数据集，产出另一份新数据，同时不改写原输入。",
+      "refs": [
+        { "label": "第 11 章", "href": "#/ch11" }
+      ]
+    },
+    {
+      "term": "有界",
+      "en": "bounded",
+      "conceptId": "unbounded-delay",
+      "def": "有已知的大小或时间上限。例如用于形容网络延迟或大小固定的输入数据集。",
+      "refs": [
+        { "label": "超时和无界延迟", "href": "#/ch9/sec_distributed_queueing" },
+        { "label": "第 12 章", "href": "#/ch12" }
+      ]
+    },
+    {
+      "term": "拜占庭故障",
+      "en": "Byzantine fault",
+      "conceptId": "byzantine-fault",
+      "def": "节点按任意错误方式行事，甚至可能撒谎，向不同节点发出彼此矛盾的恶意消息。",
+      "refs": [
+        { "label": "拜占庭故障", "href": "#/ch9/sec_distributed_byzantine" }
+      ]
+    },
+    {
+      "term": "缓存",
+      "en": "cache",
+      "conceptId": "derived-data",
+      "def": "记住近期读过的数据来加速后续访问的组件。缓存通常是不完整的，没命中就要回源到更慢但完整的底层存储。",
+      "refs": []
+    },
+    {
+      "term": "CAP 定理",
+      "en": "CAP theorem",
+      "conceptId": "cap-theorem",
+      "def": "一个在工程讨论中经常被误用、对实际系统设计直接指导意义有限的理论结果。",
+      "refs": [
+        { "label": "CAP 定理", "href": "#/ch10/the-cap-theorem" }
+      ]
+    },
+    {
+      "term": "因果关系",
+      "en": "causality",
+      "conceptId": "causality",
+      "def": "一件事“先于”另一件事发生所确立的依赖关系。比如后一事件是对前一事件的回复、建立在前者之上，或离开前者就无法解释。",
+      "refs": [
+        { "label": "“先发生”关系与并发", "href": "#/ch6/sec_replication_happens_before" }
+      ]
+    },
+    {
+      "term": "共识",
+      "en": "consensus",
+      "conceptId": "consensus",
+      "def": "分布式系统里的基本难题：让多个节点就某个决定达成一致（比如谁当领导者）。在存在故障时这比直觉上难得多。",
+      "refs": [
+        { "label": "共识", "href": "#/ch10/sec_consistency_consensus" }
+      ]
+    },
+    {
+      "term": "数据仓库",
+      "en": "data warehouse",
+      "conceptId": "data-warehouse",
+      "def": "把多个 OLTP 系统的数据汇总并整理成统一形态后，专门跑分析查询的数据库。",
+      "refs": [
+        { "label": "数据仓库", "href": "#/ch1/sec_introduction_dwh" }
+      ]
+    },
+    {
+      "term": "声明式",
+      "en": "declarative",
+      "conceptId": "declarative-query-language",
+      "def": "只说明想要结果满足什么条件，不写具体每一步怎么执行。查询优化器收到声明式查询后自己决定最优执行路径。",
+      "refs": [
+        { "label": "文档的查询语言", "href": "#/ch3/query-languages-for-documents" }
+      ]
+    },
+    {
+      "term": "反规范化",
+      "en": "denormalize",
+      "conceptId": "denormalization",
+      "def": "往原本规范化的数据里故意塞入适度冗余（如把外键关联的姓名抄一份存在本地）来加速读取。反规范化的值本质上像预计算缓存或物化视图。",
+      "refs": [
+        { "label": "规范化、反规范化与连接", "href": "#/ch3/sec_datamodels_normalization" }
+      ]
+    },
+    {
+      "term": "衍生数据",
+      "en": "derived data",
+      "conceptId": "derived-data",
+      "def": "由其他数据经过可重复的流程算出来的数据集，丢了随时能重算，通常用来加速特定查询。索引、缓存、物化视图都算衍生数据。",
+      "refs": [
+        { "label": "记录系统与衍生数据", "href": "#/ch1/sec_introduction_derived" }
+      ]
+    },
+    {
+      "term": "确定性",
+      "en": "deterministic",
+      "conceptId": "determinism",
+      "def": "一个函数只要输入相同，就永远给出完全一样的输出，不碰随机数、当前时间、网络返回等不可控因素。",
+      "refs": [
+        { "label": "确定性模拟测试", "href": "#/ch9/deterministic-simulation-testing" }
+      ]
+    },
+    {
+      "term": "分布式",
+      "en": "distributed",
+      "conceptId": "distributed-system",
+      "def": "跑在多台通过网络相连的节点上的系统。最大特点是存在部分失效：一部分坏了、另一部分正常，软件往往还搞不清到底哪边坏了。",
+      "refs": [
+        { "label": "故障与部分失效", "href": "#/ch9/sec_distributed_partial_failure" }
+      ]
+    },
+    {
+      "term": "持久性",
+      "en": "durable",
+      "conceptId": "durability",
+      "def": "把数据可靠存下来，确保即便断电、崩溃或换磁盘也不会丢。",
+      "refs": [
+        { "label": "持久性", "href": "#/ch8/durability" }
+      ]
+    },
+    {
+      "term": "ETL",
+      "en": "Extract-Transform-Load",
+      "conceptId": "etl",
+      "def": "提取-转换-加载：从业务源库抽出数据，整理成适合分析的格式，再装进数据仓库或批处理系统。",
+      "refs": [
+        { "label": "数据仓库", "href": "#/ch1/sec_introduction_dwh" }
+      ]
+    },
+    {
+      "term": "故障切换",
+      "en": "failover",
+      "conceptId": "failover",
+      "def": "在单主复制系统里，当旧领导者挂掉时把领导权切换给另一个节点的过程。",
+      "refs": [
+        { "label": "处理节点故障", "href": "#/ch6/sec_replication_failover" }
+      ]
+    },
+    {
+      "term": "容错",
+      "en": "fault-tolerant",
+      "conceptId": "fault-tolerance",
+      "def": "硬件或链路出故障时系统能自动扛住并恢复，不至于整个服务趴下。",
+      "refs": [
+        { "label": "可靠性与容错", "href": "#/ch2/sec_introduction_reliability" }
+      ]
+    },
+    {
+      "term": "流量控制",
+      "en": "flow control",
+      "conceptId": "backpressure",
+      "def": "见“背压（backpressure）”。",
+      "refs": []
+    },
+    {
+      "term": "追随者",
+      "en": "follower",
+      "conceptId": "follower",
+      "def": "不直接收客户端写请求、只负责重放领导者发来变更的副本。也叫从库（secondary）、只读副本（read replica）或热备（hot standby）。",
+      "refs": [
+        { "label": "单主复制", "href": "#/ch6/sec_replication_leader" }
+      ]
+    },
+    {
+      "term": "全文检索",
+      "en": "full-text search",
+      "conceptId": "full-text-search",
+      "def": "按任意关键词搜文档内容，通常还支持拼写纠错、词干提取和同义词扩展。全文索引属于二级索引的一种。",
+      "refs": [
+        { "label": "全文检索", "href": "#/ch4/sec_storage_full_text" }
+      ]
+    },
+    {
+      "term": "图",
+      "en": "graph",
+      "conceptId": "graph-data-model",
+      "def": "由顶点（vertex，也叫节点或实体）和连接顶点的边（edge，也叫关系或弧）构成的数据结构。",
+      "refs": [
+        { "label": "图数据模型", "href": "#/ch3/sec_datamodels_graph" }
+      ]
+    },
+    {
+      "term": "哈希",
+      "en": "hash",
+      "conceptId": "hash-sharding",
+      "def": "把任意输入映射成一个看似随机的数字的函数。相同输入必得相同输出；不同输入通常得不同结果，但存在碰撞概率。",
+      "refs": [
+        { "label": "按键的哈希分片", "href": "#/ch7/sec_sharding_hash" }
+      ]
+    },
+    {
+      "term": "幂等",
+      "en": "idempotent",
+      "conceptId": "idempotence",
+      "def": "安全支持重试的性质：一个操作反复执行很多次，最终结果和只执行一次完全相同。",
+      "refs": [
+        { "label": "幂等性", "href": "#/ch12/sec_stream_idempotence" }
+      ]
+    },
+    {
+      "term": "索引",
+      "en": "index",
+      "conceptId": "index",
+      "def": "用来按某个字段取值快速捞出对应记录的辅助数据结构。",
+      "refs": [
+        { "label": "OLTP 系统的存储与索引", "href": "#/ch4/sec_storage_oltp" }
+      ]
+    },
+    {
+      "term": "隔离性",
+      "en": "isolation",
+      "conceptId": "isolation",
+      "def": "在事务语境下，指并发跑着的多个事务互不干扰的程度。最严格的是可串行化，实际常用各种更弱的级别换取性能。",
+      "refs": [
+        { "label": "隔离性", "href": "#/ch8/sec_transactions_acid_isolation" }
+      ]
+    },
+    {
+      "term": "连接",
+      "en": "join",
+      "conceptId": "join",
+      "def": "把有关联的记录拼到一起。当一条记录用外键、文档引用或图边指向另一条记录时，查询往往需要连出被指的对象。",
+      "refs": [
+        { "label": "规范化、反规范化与连接", "href": "#/ch3/sec_datamodels_normalization" },
+        { "label": "JOIN 与 GROUP BY", "href": "#/ch11/sec_batch_join" }
+      ]
+    },
+    {
+      "term": "领导者",
+      "en": "leader",
+      "conceptId": "leader",
+      "def": "数据跨多节点复制时，被选出或指定专门接收写请求的那个副本。也叫主库（primary）或源（source）。",
+      "refs": [
+        { "label": "单主复制", "href": "#/ch6/sec_replication_leader" }
+      ]
+    },
+    {
+      "term": "线性一致",
+      "en": "linearizable",
+      "conceptId": "linearizability",
+      "def": "对外表现得就像全系统只有唯一一份副本，而且所有读写都是原子瞬时生效的。",
+      "refs": [
+        { "label": "线性一致性", "href": "#/ch10/sec_consistency_linearizability" }
+      ]
+    },
+    {
+      "term": "局部性",
+      "en": "locality",
+      "conceptId": "data-locality",
+      "def": "把经常一起被读取的数据挨着存放在磁盘或内存里，以此减少寻道次数和网络往返。",
+      "refs": [
+        { "label": "读写的数据局部性", "href": "#/ch3/sec_datamodels_document_locality" }
+      ]
+    },
+    {
+      "term": "锁",
+      "en": "lock",
+      "conceptId": "two-phase-locking",
+      "def": "保证同一时间只有一个线程、节点或事务能碰某个资源的机制，后来者必须排队等锁放开。",
+      "refs": [
+        { "label": "两阶段锁定（2PL）", "href": "#/ch8/sec_transactions_2pl" },
+        { "label": "分布式锁和租约", "href": "#/ch9/sec_distributed_lock_fencing" }
+      ]
+    },
+    {
+      "term": "日志",
+      "en": "log",
+      "conceptId": "log",
+      "def": "只许往末尾追加的数据文件。常见形态包括保崩溃安全的预写日志 WAL、日志结构存储的主数据文件、复制日志，以及流处理里的事件日志。",
+      "refs": [
+        { "label": "使 B 树可靠", "href": "#/ch4/sec_storage_btree_wal" },
+        { "label": "日志结构存储", "href": "#/ch4/sec_storage_log_structured" },
+        { "label": "单主复制", "href": "#/ch6/sec_replication_leader" },
+        { "label": "基于日志的消息代理", "href": "#/ch12/sec_stream_log" }
+      ]
+    },
+    {
+      "term": "物化",
+      "en": "materialize",
+      "conceptId": "materialization",
+      "def": "提前把计算结果算好存进磁盘或内存，查询时直接拿现成的，不用临时现算。",
+      "refs": [
+        { "label": "事件溯源与 CQRS", "href": "#/ch3/sec_datamodels_events" }
+      ]
+    },
+    {
+      "term": "节点",
+      "en": "node",
+      "conceptId": "distributed-system",
+      "def": "跑在某台物理机或虚拟机上的软件实例，通过网络跟别的节点配合干活。",
+      "refs": []
+    },
+    {
+      "term": "规范化",
+      "en": "normalized",
+      "conceptId": "normalization",
+      "def": "尽量消掉数据里的重复副本。一份信息全库只留一处，改起来只需动一个地方，不用到处同步。",
+      "refs": [
+        { "label": "规范化、反规范化与连接", "href": "#/ch3/sec_datamodels_normalization" }
+      ]
+    },
+    {
+      "term": "OLAP",
+      "en": "Online Analytic Processing",
+      "conceptId": "olap",
+      "def": "在线分析处理：典型负载是扫大量记录、只挑少数几列做聚合计算（count、sum、avg）。",
+      "refs": [
+        { "label": "分析型与事务型系统", "href": "#/ch1/sec_introduction_analytics" }
+      ]
+    },
+    {
+      "term": "OLTP",
+      "en": "Online Transaction Processing",
+      "conceptId": "oltp",
+      "def": "在线事务处理：典型负载是低延迟读写少量记录，通常通过主键或索引精准定位。",
+      "refs": [
+        { "label": "分析型与事务型系统", "href": "#/ch1/sec_introduction_analytics" }
+      ]
+    },
+    {
+      "term": "分片",
+      "en": "sharding",
+      "conceptId": "sharding",
+      "def": "单台机器装不下数据时，把大数据集或计算任务拆成小份分散到多台机器上。也叫分区（partitioning）。",
+      "refs": [
+        { "label": "第 7 章", "href": "#/ch7" }
+      ]
+    },
+    {
+      "term": "分位数",
+      "en": "percentile",
+      "conceptId": "percentile",
+      "def": "用来看数据分布的指标，表示有多少比例的值低于某个阈值。比如 p95 为 t，说明 95% 的请求比 t 快，5% 比 t 慢。",
+      "refs": [
+        { "label": "描述性能", "href": "#/ch2/sec_introduction_percentiles" }
+      ]
+    },
+    {
+      "term": "主键",
+      "en": "primary key",
+      "conceptId": "secondary-index",
+      "def": "在表或集合里唯一标定一条记录的值（数字或字符串），多数应用在创建时自动生成，不交由用户手填。",
+      "refs": []
+    },
+    {
+      "term": "法定人数",
+      "en": "quorum",
+      "conceptId": "quorum",
+      "def": "一个读写操作被认定成功前，至少需要参与确认的最少副本节点数。",
+      "refs": [
+        { "label": "读写仲裁", "href": "#/ch6/sec_replication_quorum_condition" }
+      ]
+    },
+    {
+      "term": "再平衡",
+      "en": "rebalance",
+      "conceptId": "rebalancing",
+      "def": "为了均衡集群负载或应对节点增减，把部分数据分片从一个节点迁到另一个节点的过程。",
+      "refs": [
+        { "label": "键值数据的分片", "href": "#/ch7/sec_sharding_key_value" }
+      ]
+    },
+    {
+      "term": "复制",
+      "en": "replication",
+      "conceptId": "replication",
+      "def": "在多个节点（副本）上保存相同的数据拷贝，这样部分机器坏了或断网时数据照样可用。",
+      "refs": [
+        { "label": "第 6 章", "href": "#/ch6" }
+      ]
+    },
+    {
+      "term": "模式",
+      "en": "schema",
+      "conceptId": "schema-evolution",
+      "def": "对数据有哪些字段、分别是什么类型的约束描述。可以在写入时校验，也可以在读取时按代码理解，还会随业务演化。",
+      "refs": [
+        { "label": "文档模型中的模式灵活性", "href": "#/ch3/sec_datamodels_schema_flexibility" },
+        { "label": "第 5 章", "href": "#/ch5" }
+      ]
+    },
+    {
+      "term": "二级索引",
+      "en": "secondary index",
+      "conceptId": "secondary-index",
+      "def": "除主键之外额外维护的查找结构，用来快速筛选符合非主键条件的一批记录。",
+      "refs": [
+        { "label": "多列索引与二级索引", "href": "#/ch4/sec_storage_index_multicolumn" },
+        { "label": "分片与二级索引", "href": "#/ch7/sec_sharding_secondary_indexes" }
+      ]
+    },
+    {
+      "term": "可串行化",
+      "en": "serializable",
+      "conceptId": "serializability",
+      "def": "最强的一类事务隔离保证：哪怕多个事务并发运行，最终效果也等价于把它们排成一队逐个串行执行。",
+      "refs": [
+        { "label": "可串行化", "href": "#/ch8/sec_transactions_serializability" }
+      ]
+    },
+    {
+      "term": "无共享",
+      "en": "shared-nothing",
+      "conceptId": "shared-nothing-architecture",
+      "def": "每台机器独享自己的 CPU、内存和磁盘，机器间全靠普通网络连接配合的系统架构，与共享内存、共享磁盘相对。",
+      "refs": [
+        { "label": "共享内存、共享磁盘与无共享架构", "href": "#/ch2/sec_introduction_shared_nothing" }
+      ]
+    },
+    {
+      "term": "偏斜",
+      "en": "skew",
+      "conceptId": "skew",
+      "def": "1. 负载或数据在分片间分配极不均衡，少数节点承受绝大部分压力（即热点）。2. 时序异常，比如读偏差、写偏差或机器间的时钟偏差。",
+      "refs": [
+        { "label": "倾斜的工作负载与缓解热点", "href": "#/ch7/sec_sharding_skew" },
+        { "label": "快照隔离与可重复读", "href": "#/ch8/sec_transactions_snapshot_isolation" },
+        { "label": "写偏差与幻读", "href": "#/ch8/sec_transactions_write_skew" },
+        { "label": "用于事件排序的时间戳", "href": "#/ch9/sec_distributed_lww" }
+      ]
+    },
+    {
+      "term": "脑裂",
+      "en": "split brain",
+      "conceptId": "split-brain",
+      "def": "分布式系统里两个节点同时自认为是唯一领导者并各自接受写入，极易导致数据冲突或丢失。",
+      "refs": [
+        { "label": "处理节点故障", "href": "#/ch6/sec_replication_failover" },
+        { "label": "多数派原则", "href": "#/ch9/sec_distributed_majority" }
+      ]
+    },
+    {
+      "term": "存储过程",
+      "en": "stored procedure",
+      "conceptId": "stored-procedure",
+      "def": "把整段事务逻辑预先写好放进数据库服务端执行，运行中不需要和客户端反复通过网络交互。",
+      "refs": [
+        { "label": "实际串行执行", "href": "#/ch8/sec_transactions_serial" }
+      ]
+    },
+    {
+      "term": "流处理",
+      "en": "stream process",
+      "conceptId": "stream-processing",
+      "def": "一直不停跑着的计算任务：源源不断吃进无界事件流，实时算出新事件或更新状态。",
+      "refs": [
+        { "label": "第 12 章", "href": "#/ch12" }
+      ]
+    },
+    {
+      "term": "同步",
+      "en": "synchronous",
+      "conceptId": "synchronous-replication",
+      "def": "“异步”的反义词：发出去后必须等对方做完并回确认，才往下继续。",
+      "refs": []
+    },
+    {
+      "term": "记录系统",
+      "en": "system of record",
+      "conceptId": "system-of-record",
+      "def": "保存某份数据权威版本的系统，也叫权威数据源（source of truth）。新数据先写这里，其他系统的数据都是从这派生出去的。",
+      "refs": [
+        { "label": "记录系统与衍生数据", "href": "#/ch1/sec_introduction_derived" }
+      ]
+    },
+    {
+      "term": "超时",
+      "en": "timeout",
+      "conceptId": "timeout",
+      "def": "最常用的故障探测手段：等了多久还没回音就先算超时。但你分不清对方真挂了、忙不过来还是网络把包吞了。",
+      "refs": [
+        { "label": "超时和无界延迟", "href": "#/ch9/sec_distributed_queueing" }
+      ]
+    },
+    {
+      "term": "全序",
+      "en": "total order",
+      "conceptId": "total-order",
+      "def": "任意挑出两个元素都能明确比出谁先谁后的关系（比如整数大小）。如果有两个元素没法比出先后，那就是偏序（partial order）。",
+      "refs": []
+    },
+    {
+      "term": "事务",
+      "en": "transaction",
+      "conceptId": "transaction",
+      "def": "把一串读写操作打包成一个逻辑单元，要么一起成要么一起回滚，帮应用省去大量并发和半途出错的善后代码。",
+      "refs": [
+        { "label": "第 8 章", "href": "#/ch8" }
+      ]
+    },
+    {
+      "term": "两阶段提交",
+      "en": "two-phase commit, 2PC",
+      "conceptId": "two-phase-commit",
+      "def": "让多个独立的数据库节点或分区就一个事务达成一致的协议：要么大家一起原子提交，要么全部中止回滚。",
+      "refs": [
+        { "label": "两阶段提交（2PC）", "href": "#/ch8/sec_transactions_2pc" }
+      ]
+    },
+    {
+      "term": "两阶段锁",
+      "en": "two-phase locking, 2PL",
+      "conceptId": "two-phase-locking",
+      "def": "靠加锁实现可串行化隔离的经典算法：事务在读或写数据时加相应锁，并一直握到提交或中止才放开。",
+      "refs": [
+        { "label": "两阶段锁定（2PL）", "href": "#/ch8/sec_transactions_2pl" }
+      ]
+    },
+    {
+      "term": "无界",
+      "en": "unbounded",
+      "conceptId": "unbounded-delay",
+      "def": "没有已知的体积或时间上限，随时可能来新数据或拖更久。“有界”的反义词。",
+      "refs": []
+    }
+  ]
+}

@@ -1,0 +1,899 @@
+{
+  "id": "ch7",
+  "num": 7,
+  "part": "II",
+  "title": "数据分片",
+  "titleEn": "Sharding",
+  "tagline": "把大数据集拆到多台机器，平衡负载并解决路由与索引难题",
+  "coreQuestions": [
+    "单机扛不住数据量或写入吞吐时，有哪些分片策略，它们在范围查询和热点上如何取舍？",
+    "增删集群节点时，怎样在不引发全量数据搬迁风暴的前提下安全地再平衡分片？",
+    "客户端发起读写请求时，系统如何知道目标键落在哪个节点，并防止路由信息出现脑裂？",
+    "引入二级索引后，本地索引和全局索引在写入代价、扇出查询和分布式事务上各自付出什么代价？"
+  ],
+  "summary": "数据量或写入吞吐量超出单机上限时，需要用分片把数据集拆到多个节点。本章先辨析分片的利弊与多租户单元化应用，随后对比键范围分片、哈希分片与一致性哈希在范围扫描和负载倾斜上的取舍，并讨论取模失灵、固定分片数与按哈希范围动态拆分的再平衡策略。接着说明热键拆分与人工介入再平衡的运维权衡，对比客户端直连、路由层与随机节点转发三种请求路由，以及协调服务和流言协议如何维护分片映射。最后剖析本地与全局二级索引在读写放大上的一对核心权衡。",
+  "takeaways": [
+    "单机还扛得住时尽量不分片：复制无论规模大小都有用，但分片会引入跨分片查询和分布式事务等显著复杂度。",
+    "多租户按租户分片能换取资源与故障隔离、单独备份恢复和数据驻留，但要警惕大租户爆仓与跨租户连接难题。",
+    "键范围分片支持高效范围查询，却容易因时间戳等连续写入形成热点；哈希分片能打散写入热点，却破坏了键的局部顺序。",
+    "直接对节点数取模会导致扩缩容时大量数据迁移；改用固定数量分片整片挪动，或用哈希范围动态拆分，才能平滑再平衡。",
+    "一致性哈希只保证键分布大致均匀，防不住明星账号等热点键；必要时可加随机前缀拆散写入，但读取需汇总全部拆分键。",
+    "全自动再平衡碰上自动失效检测容易引发级联失效，由系统给出建议、运维人员确认执行往往更稳妥。",
+    "本地二级索引写单分片但读要扇出全部分片；全局二级索引读单个索引分片即可拿 ID，但写入可能跨多片且需异步更新或分布式事务。"
+  ],
+  "sections": [
+    {
+      "id": "sec_sharding_reasons",
+      "gist": "分片靠横向扩展分担容量与写入压力，但会牺牲单机事务与简单查询。",
+      "points": [
+        "只读瓶颈靠复制就能扩展，只有数据量或写入吞吐单机扛不住时才需要分片。",
+        "选定分区键后很难反悔，按非分区键查询需扫描全部分片，跨分片写入要靠昂贵的分布式事务。",
+        "Redis、VoltDB 和 FoundationDB 甚至在单机每核运行一个分片以利用多核与 NUMA。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_sharding_multitenancy",
+      "gist": "按租户分片可实现资源与故障隔离，但也面临大租户爆仓与跨租户连接难题。",
+      "points": [
+        "单元化架构将存储与应用按租户划成独立单元，把单点故障关在局部范围内。",
+        "独立分片便于按租户备份恢复、满足 GDPR 删除与数据驻留法规，以及灰度迁移模式。",
+        "大租户单节点装不下时仍需二次分片，小租户过多时合并与后续迁出也增加运维难度。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_sharding_key_value",
+      "gist": "键值分片核心目标是均匀分摊负载并便于再平衡，防止倾斜压垮热点分片。",
+      "points": [
+        "极端倾斜会让 10 节点集群中 9 个闲置，全部瓶颈卡在单个热分片或热键上。",
+        "理想的分片算法必须根据分区键快速定位分片，且在增删节点时只需迁移少量数据。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_sharding_key_range",
+      "gist": "键范围分片按连续区间分配键以利范围扫描，但相邻键连续写入易出热点。",
+      "points": [
+        "类似百科全书分卷，分片边界需按实际数据分布手动或自动调整，而不应等宽硬切。",
+        "分片内部用 B 树或 SSTable 有序存键，天然支持范围扫描和联合索引查询。",
+        "用时间戳作键会把所有写入砸向本月分片，改用“传感器 ID + 时间戳”复合键可打散写入。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "rebalancing-key-range-sharded-data",
+      "gist": "键范围分片通过预拆分起步、按体积或写入阈值动态拆分来适应数据增长。",
+      "points": [
+        "HBase、MongoDB 支持建库时预拆分，但需要事先大致了解键的分布范围。",
+        "分片超限或写吞吐持续偏高时触发拆分，数据大删后相邻小分片也可合并。",
+        "拆分要把分片数据重写进新文件，给本就高负载的热分片雪上加霜。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_sharding_hash",
+      "gist": "哈希分片用哈希函数打散分区键以消除顺序倾斜，但分片函数必须跨进程一致。",
+      "points": [
+        "MD5、Murmur3 等非密码学哈希足以把相似键均匀映射到整数范围。",
+        "Java Object.hashCode() 和 Ruby Object#hash 跨进程结果不同，绝不能用于分片。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "hash-modulo-number-of-nodes",
+      "gist": "直接按节点数取模会在集群扩缩容时引发大规模数据迁徙，再平衡代价极高。",
+      "points": [
+        "从 3 节点扩到 4 节点，绝大多数键的 hash % N 结果改变，必须跨节点搬迁。",
+        "模 N 虽然映射计算简单，但因移动了过多不必要的数据而在集群运维中不可用。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "fixed-number-of-shards",
+      "gist": "预设远超节点数的固定分片，扩缩容只需整片迁移而保持键到分片映射不变。",
+      "points": [
+        "例如先建 1,000 个分片，增删节点时在节点间挪动完整分片，迁移期间仍按旧映射读写。",
+        "选因数多的分片数便于适配任意集群规模，还能给性能更强的节点多分配几个分片。",
+        "分片总数定死后，数据量暴涨会导致单个分片过大，重新调整分片数停机代价高昂。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sharding-by-hash-range",
+      "gist": "按哈希值区间分片并允许动态拆分，兼顾了负载打散与分片数随数据量伸缩。",
+      "points": [
+        "对分区键失去范围查询能力，但“分区键 + 排序键”复合键仍可在分片内高效范围扫描。",
+        "YugabyteDB 和 DynamoDB 采用连续哈希范围，按分片负载按需拆分。",
+        "Cassandra 和 ScyllaDB 每节点分配多个随机边界哈希区间，靠多区间统计平均抵消大小不均。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_sharding_consistent_hashing",
+      "gist": "一致性哈希在分片数变化时尽量少搬键，与副本一致性或 ACID 一致性无关。",
+      "points": [
+        "它追求两个目标：各分片键数大致相等，增减分片时迁移的键尽可能少。",
+        "Cassandra 拆分子范围给新节点，而约会哈希和跳跃一致性哈希从全网各节点抽调单键。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_sharding_skew",
+      "gist": "哈希打散防不住单个热键的极端流量，可通过独立分片或随机前缀拆分散热。",
+      "points": [
+        "名人事件等工作负载倾斜会让少数分片过载，此时按范围系统可为热键单独划片甚至配专用机。",
+        "应用层给热键加两位随机数前缀可拆成 100 份分散写入，但读取需查全部分片并合并。",
+        "热键状态会随时间退潮，且写热点与读热点需要分别记账与治理。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_sharding_operations",
+      "gist": "全自动再平衡虽省事但不可预测，遇上自动故障检测可能触发雪崩式级联失效。",
+      "points": [
+        "再平衡本身要搬运大量数据，若系统已接近写入上限，拆分速度甚至赶不上新写入。",
+        "过载节点变慢被误判宕机后，自动把它的分片挪给其他节点会压垮整套集群。",
+        "Couchbase 和 Riak 生成建议方案并由人工确认提交，在效率与安全间取得折中。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_sharding_routing",
+      "gist": "请求路由决定客户端如何找到分片主节点，多靠共识协调服务或流言协议同步映射。",
+      "points": [
+        "路由落地有三种方式：连任意节点转发、经分片感知路由层中转，或客户端缓存映射直连。",
+        "HBase、Kubernetes、TiDB 等用 ZooKeeper、etcd 或内置 Raft 防止协调者脑裂。",
+        "Cassandra 等无主库用流言协议传播状态，一致性较弱但契合其宽松一致性定位。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_sharding_secondary_indexes",
+      "gist": "二级索引值无法直接对齐分区键，分片存储只能选本地索引或全局索引两条路。",
+      "points": [
+        "二级索引按非分区键搜索记录，一条查询命中的记录往往分散在多个主键分片里。",
+        "本地索引写单分片而读全部分片，全局索引按词项单独分片以简化单条件点查。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "id166",
+      "gist": "本地二级索引各自只管本分片数据，写入快但无分区键查询必须扇出所有分片。",
+      "points": [
+        "每个分片独立维护本片倒排列表，写入、更新和删除只需修改这一个分片。",
+        "查全部结果时要并发询问所有分片再合并，极易被最慢节点引发尾部延迟放大。",
+        "加分片只能扩展存储容量，因为每次全片扫描仍耗费所有分片算力，吞吐无法线性涨。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "id167",
+      "gist": "全局二级索引按词项单独分片，单条件查一个分片即得 ID，但跨片同步写入复杂。",
+      "points": [
+        "多条件逻辑 AND 查询需跨多个索引分片拉取长倒排列表并在网络端求交集。",
+        "写一条记录可能波及多个索引分片，需靠分布式事务（如 TiDB）或异步更新（如 DynamoDB）同步。",
+        "在读多写少且倒排列表不太长的场景下，全局索引明显优于全分片扇出查询。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "summary",
+      "gist": "分片靠均匀切分与再平衡扩展集群，但跨分片多写与一致保证需靠后续事务解决。",
+      "points": [
+        "键范围与哈希分片常结合复合键使用：第一部分定分片，其余部分在分片内有序扫描。",
+        "二级索引取舍与请求路由服务于分片寻址，跨分片原子写入则是下章事务的核心议题。"
+      ],
+      "importance": 3
+    }
+  ],
+  "concepts": [
+    {
+      "id": "sharding",
+      "name": "分片",
+      "en": "Sharding",
+      "aliases": ["分区", "partition", "shard", "range", "region", "tablet", "vnode", "vBucket"],
+      "def": "把大数据集拆分成较小的独立子集，分散存放在不同节点上以实现横向扩展。",
+      "detail": "每条记录通常只属于一个分片，每个分片实质上是一个小数据库。分片常与复制并用，让每个分片的副本存到多台节点兼顾容错与高吞吐；在单机场景下，Redis 等系统也会按 CPU 核数在机内分片。",
+      "section": "sec_sharding_reasons",
+      "importance": 3,
+      "systems": ["HBase", "MongoDB", "CockroachDB", "TiDB", "Cassandra"]
+    },
+    {
+      "id": "partition-key",
+      "name": "分区键",
+      "en": "Partition Key",
+      "aliases": ["分片键"],
+      "def": "决定一条记录应放入哪个分片的键或表列，分区键相同的记录总落在同一分片。",
+      "detail": "键值存储中分区键通常是键本身或键的第一部分，关系表中则可以是任意列。分区键一旦选定极难更改，知道分区键就能直达对应节点，不知道则往往只能扫描全部分片。",
+      "section": "sec_sharding_reasons",
+      "importance": 3,
+      "systems": ["DynamoDB", "Cassandra", "MongoDB", "BigQuery"]
+    },
+    {
+      "id": "multitenancy",
+      "name": "多租户",
+      "en": "Multitenancy",
+      "aliases": ["多租户分片"],
+      "def": "多个客户（租户）共用一套 SaaS 或云服务软件架构，同时各自保持隔离的数据集。",
+      "detail": "通过为每个租户分配独立分片或把小租户合并进大分片，可获得资源隔离、权限防越权、按租户备份恢复、合规删除以及逐步迁移模式等好处，但要留意大租户单机装不下及跨租户连接难题。",
+      "section": "sec_sharding_multitenancy",
+      "importance": 2,
+      "systems": ["SaaS 平台", "Citus"]
+    },
+    {
+      "id": "cell-based-architecture",
+      "name": "单元化架构",
+      "en": "Cell-Based Architecture",
+      "aliases": ["单元化"],
+      "def": "把为一组租户服务的应用代码和存储打包为自包含单元，使各单元基本独立运行的架构。",
+      "detail": "单元化把分片思路从存储层延伸到计算层，核心收益是故障隔离：单个单元出错时，影响被控制在单元内部租户，不会波及集群里的其他单元。",
+      "section": "sec_sharding_multitenancy",
+      "importance": 2,
+      "systems": ["大规模云服务"]
+    },
+    {
+      "id": "data-residency",
+      "name": "数据驻留",
+      "en": "Data Residency",
+      "aliases": [],
+      "def": "法规要求特定用户或租户的数据必须物理存放在指定国家或司法管辖区境内的合规约束。",
+      "detail": "在多租户分片架构下，支持区域感知的数据库可以把特定租户的分片直接调度到合规地区的节点，满足隐私法规和主权边界要求。",
+      "section": "sec_sharding_multitenancy",
+      "importance": 2,
+      "systems": ["CockroachDB", "YugabyteDB"]
+    },
+    {
+      "id": "rebalancing",
+      "name": "再平衡",
+      "en": "Rebalancing",
+      "aliases": ["重新平衡"],
+      "def": "集群增删节点或分片负载失衡时，把数据和请求份额重新均匀分散到现有节点的过程。",
+      "detail": "再平衡追求只迁移必要的最少数据，且迁移期间集群仍能正常接收读写请求。常见方法包括固定分片数整片搬迁，以及基于键范围或哈希范围动态拆分与合并分片。",
+      "section": "sec_sharding_key_value",
+      "importance": 3,
+      "systems": ["Riak", "Elasticsearch", "HBase", "DynamoDB"]
+    },
+    {
+      "id": "skew",
+      "name": "倾斜",
+      "en": "Skew",
+      "aliases": ["数据倾斜", "负载倾斜"],
+      "def": "分片分配不均，导致部分分片承担的数据量或请求吞吐远高于其他分片的现象。",
+      "detail": "倾斜会大幅削弱水平扩展的收益，极端情况下 10 节点集群可能有 9 个节点几乎闲置，所有请求被卡在唯一过载的分片上。",
+      "section": "sec_sharding_key_value",
+      "importance": 3,
+      "systems": ["分布式键值存储"]
+    },
+    {
+      "id": "hot-spot",
+      "name": "热点",
+      "en": "Hot Spot",
+      "aliases": ["热分片", "hot shard"],
+      "def": "因为负载倾斜而承受了不成比例的高数据量、高写入或高读取压力的分片或节点。",
+      "detail": "按时间顺序递增的主键在键范围分片下极易制造写入热点，而社交名人事件则会在任何分片算法下引爆单键访问热点。热分片往往拖慢整体尾延迟，甚至把单台节点压垮。",
+      "section": "sec_sharding_key_value",
+      "importance": 3,
+      "systems": ["HBase", "DynamoDB"]
+    },
+    {
+      "id": "hot-key",
+      "name": "热键",
+      "en": "Hot Key",
+      "aliases": [],
+      "def": "少数特定键值承受远超其他键的读写请求或子数据量，导致所在分片过载的键。",
+      "detail": "例如社交平台上拥有数百万粉丝的名人用户 ID 或爆火事件 ID。单靠一致性哈希无法打散热键流量，需要专用分片、专用机器或应用层加随机前缀拆分来缓解。",
+      "section": "sec_sharding_key_value",
+      "importance": 2,
+      "systems": ["DynamoDB", "社交媒体后端"]
+    },
+    {
+      "id": "key-range-sharding",
+      "name": "键范围分片",
+      "en": "Key-Range Sharding",
+      "aliases": ["按键范围分片"],
+      "def": "按分区键字典或数值顺序划定连续最小值到最大值区间，每个分片掌管一段区间的分片方式。",
+      "detail": "就像按首字母分卷的百科全书，边界需依据实际数据密度动态调整。分片内部以 B 树或 SSTable 有序保存键，高效支持范围扫描，但时间戳等递增键写入全落到最新分片易造热点。",
+      "section": "sec_sharding_key_range",
+      "importance": 3,
+      "systems": ["Bigtable", "HBase", "CockroachDB", "FoundationDB", "Vitess"]
+    },
+    {
+      "id": "pre-splitting",
+      "name": "预拆分",
+      "en": "Pre-Splitting",
+      "aliases": [],
+      "def": "在空数据库尚未写入数据时，预先配置好一组初始分片及键范围边界的初始化做法。",
+      "detail": "建库初期若只有单一分片，冷启动写入会全挤在一个节点上。HBase 和 MongoDB 允许预先划好分片边界，但要求运维人员提前大致掌握业务键的分布规律。",
+      "section": "rebalancing-key-range-sharded-data",
+      "importance": 1,
+      "systems": ["HBase", "MongoDB"]
+    },
+    {
+      "id": "shard-splitting",
+      "name": "分片拆分",
+      "en": "Shard Splitting",
+      "aliases": ["动态拆分"],
+      "def": "当分片体积达到上限或持续写入吞吐过高时，将其一分为二成连续子范围并迁往其他节点。",
+      "detail": "类似 B 树节点分裂或日志结构存储压实，删掉大量数据时相邻小分片也会合并。拆分需要把整片数据重写进新文件，给已经高负载的热分片带来额外 I/O 压力。",
+      "section": "rebalancing-key-range-sharded-data",
+      "importance": 2,
+      "systems": ["HBase", "CockroachDB", "YugabyteDB", "DynamoDB"]
+    },
+    {
+      "id": "hash-sharding",
+      "name": "哈希分片",
+      "en": "Hash Sharding",
+      "aliases": ["按键哈希分片"],
+      "def": "先对分区键计算确定性哈希函数，再把哈希值映射到对应分片来打散相邻键的分片策略。",
+      "detail": "MD5、Murmur3 等非密码学哈希函数能把相似字符串均匀散落到整数空间，消除时间序热点的隐患，但代价是破坏了键的自然顺序，无法再按分区键高效做范围查询。",
+      "section": "sec_sharding_hash",
+      "importance": 3,
+      "systems": ["MongoDB", "Cassandra", "ScyllaDB", "DynamoDB"]
+    },
+    {
+      "id": "hash-mod-n",
+      "name": "哈希取模节点数",
+      "en": "Hash Modulo N",
+      "aliases": ["模 N 分片", "取模"],
+      "def": "直接计算 hash(key) % N（N 为节点数）来决定键存放在哪个节点的朴素分配方法。",
+      "detail": "计算简单但再平衡灾难性：一旦增删节点导致 N 变化，绝大多数键的余数结果都会变动，迫使海量记录在节点间做无谓迁徙，因此实际分布式数据库不会直接采用。",
+      "section": "hash-modulo-number-of-nodes",
+      "importance": 2,
+      "systems": []
+    },
+    {
+      "id": "fixed-number-of-shards",
+      "name": "固定数量分片",
+      "en": "Fixed Number of Shards",
+      "aliases": ["固定分片数"],
+      "def": "建库时一次划定远超当前节点数的固定分片（如 1,000 片），每台节点持有多个完整分片。",
+      "detail": "扩缩容时只需在节点间整片挪动分片归属，键到分片的映射关系恒定不变，且可向高配节点多配分片。缺点是总分片数事后极难调整，数据总量暴增十倍时单分片体积会变得过大。",
+      "section": "fixed-number-of-shards",
+      "importance": 3,
+      "systems": ["Citus", "Riak", "Elasticsearch", "Couchbase"]
+    },
+    {
+      "id": "hash-range-sharding",
+      "name": "哈希范围分片",
+      "en": "Hash-Range Sharding",
+      "aliases": ["按哈希范围分片"],
+      "def": "把键哈希后的整个整数空间切分为连续哈希区间，支持按分片大小或负载动态拆分和合并。",
+      "detail": "结合了哈希打散热点与范围分片可动态伸缩分片数量的优点。DynamoDB 和 YugabyteDB 用连续边界按需拆分；Cassandra 和 ScyllaDB 则为每节点分配多个随机边界区间以均值抵消偏差。",
+      "section": "sharding-by-hash-range",
+      "importance": 3,
+      "systems": ["DynamoDB", "YugabyteDB", "Cassandra", "ScyllaDB", "MongoDB"]
+    },
+    {
+      "id": "compound-key",
+      "name": "复合键",
+      "en": "Compound Key",
+      "aliases": ["复合主键"],
+      "def": "由多列组合而成的键，通常第一部分作分区键定分片，其余列决定分片内部排序顺序。",
+      "detail": "哈希分片虽打散了分区键，但配合复合键就能在同一个分区键下对排序列做高效范围查询（如先按传感器 ID 分片，再按时间戳排序）。数据仓库的分区键加聚簇键也遵循相同思路。",
+      "section": "sharding-by-hash-range",
+      "importance": 2,
+      "systems": ["Cassandra", "DynamoDB", "BigQuery", "Snowflake"]
+    },
+    {
+      "id": "consistent-hashing",
+      "name": "一致性哈希",
+      "en": "Consistent Hashing",
+      "aliases": [],
+      "def": "让键均匀分布到各分片，且在分片数量变动时把跨分片迁移的键数降至最低的哈希映射算法。",
+      "detail": "名称里的“一致”仅指键倾向留在原分片，与副本一致性或 ACID 一致性完全无关。常见分支包括拆分少量区间的环状区间法，以及从全网均匀抽调单键的约会哈希和跳跃一致性哈希。",
+      "section": "sec_sharding_consistent_hashing",
+      "importance": 3,
+      "systems": ["Cassandra", "ScyllaDB"]
+    },
+    {
+      "id": "rendezvous-hashing",
+      "name": "最高随机权重哈希",
+      "en": "Rendezvous Hashing",
+      "aliases": ["约会哈希", "HRW"],
+      "def": "对键与每个节点组合分别算权重哈希、取最高分节点归属的一类一致性哈希算法。",
+      "detail": "与 Cassandra 拆分现有分片子范围不同，加入新节点时，约会哈希会把原来散在所有其他老节点上的少量单键均匀迁到新节点，适合按具体应用特征选型。",
+      "section": "sec_sharding_consistent_hashing",
+      "importance": 1,
+      "systems": ["分布式缓存与路由层"]
+    },
+    {
+      "id": "jump-consistent-hash",
+      "name": "跳跃一致性哈希",
+      "en": "Jump Consistent Hash",
+      "aliases": [],
+      "def": "无需维护节点环状态、直接以极低内存按整数桶数映射键的轻量级一致性哈希算法。",
+      "detail": "和约会哈希一样，当分片数增加时它会把原本散落全网的少量单个键平滑迁往新分片，代码简洁且分布极其均匀，但通常要求分片以连续整数编号。",
+      "section": "sec_sharding_consistent_hashing",
+      "importance": 1,
+      "systems": ["分布式存储路由"]
+    },
+    {
+      "id": "hot-key-splitting",
+      "name": "热键拆分",
+      "en": "Hot-Key Splitting",
+      "aliases": ["随机前缀拆分"],
+      "def": "在应用层为极端热门的键拼接两位等随机数前后缀，把单个热键的写入打散到多个分片。",
+      "detail": "加两位十进制随机数即可把写入拆到 100 个键分担压力。代价是读取该键时必须并发读取全部 100 个子键再合并结果，且需要额外元数据账本追踪哪些键处于拆分状态。",
+      "section": "sec_sharding_skew",
+      "importance": 2,
+      "systems": ["应用层补偿", "DynamoDB"]
+    },
+    {
+      "id": "automatic-rebalancing",
+      "name": "全自动再平衡",
+      "en": "Automatic Rebalancing",
+      "aliases": ["自动再平衡"],
+      "def": "系统无需管理员干预，自行决定何时拆分分片或跨节点搬迁分片的运维模式。",
+      "detail": "虽减少人工操作并能自动应对流量波峰波谷，但大流量搬迁开销不可预测，在近写入上限时拆分甚至追不上新写入。Couchbase 和 Riak 折中采用“系统生成方案、人工确认提交”。",
+      "section": "sec_sharding_operations",
+      "importance": 2,
+      "systems": ["DynamoDB", "Couchbase", "Riak"]
+    },
+    {
+      "id": "cascading-failure",
+      "name": "级联失效",
+      "en": "Cascading Failure",
+      "aliases": ["雪崩失效"],
+      "def": "个别节点过载或失效引发周边节点负载骤增，进而连环拖垮更多节点的大面积故障。",
+      "detail": "当全自动再平衡搭配自动失效检测时尤为危险：过载变慢的节点被误判宕机，系统自动挪走其分片加重其他节点负担，导致剩余节点相继过载并被误判，滚雪球式瘫痪全集群。",
+      "section": "sec_sharding_operations",
+      "importance": 2,
+      "systems": ["自动再平衡集群"]
+    },
+    {
+      "id": "request-routing",
+      "name": "请求路由",
+      "en": "Request Routing",
+      "aliases": [],
+      "def": "客户端读写某个键时，定位持有该键所在分片副本的目标节点 IP 和端口的寻址机制。",
+      "detail": "不同于无状态服务的普通负载均衡，分片数据库请求必须命中持有对应分片的节点。实现上可分为任意节点转发、分片感知路由层中转以及分片感知客户端直连三种模式，均需防止切换期错乱与协调脑裂。",
+      "section": "sec_sharding_routing",
+      "importance": 3,
+      "systems": ["MongoDB (mongos)", "HBase", "TiDB", "Cassandra"]
+    },
+    {
+      "id": "coordination-service",
+      "name": "协调服务",
+      "en": "Coordination Service",
+      "aliases": [],
+      "def": "使用共识算法容错维护权威集群元数据，并向路由层和客户端推送分片分配变更的服务。",
+      "detail": "ZooKeeper、etcd 或内置 Raft 协议防止了单一协调者故障和故障切换脑裂。HBase、SolrCloud 和 Kubernetes 依赖独立协调服务，Kafka、TiDB、YugabyteDB 则内置 Raft 实现同类协调。",
+      "section": "sec_sharding_routing",
+      "importance": 2,
+      "systems": ["ZooKeeper", "etcd", "MongoDB Config Server", "TiDB"]
+    },
+    {
+      "id": "gossip-protocol",
+      "name": "流言协议",
+      "en": "Gossip Protocol",
+      "aliases": ["八卦协议"],
+      "def": "不依赖中心协调节点，由集群节点彼此间随机传播并逐步同步集群拓扑和分片状态的去中心化协议。",
+      "detail": "一致性比共识协议弱得多，不同节点可能短时看到相互矛盾的分片归属脑裂状态，因此更常见于原本只提供较弱一致性保证的无主复制数据库。",
+      "section": "sec_sharding_routing",
+      "importance": 2,
+      "systems": ["Cassandra", "ScyllaDB", "Riak"]
+    },
+    {
+      "id": "secondary-index",
+      "name": "二级索引",
+      "en": "Secondary Index",
+      "aliases": [],
+      "def": "建立在非主键、非唯一列或字段上的辅助索引，用于按属性值或全文词项反查匹配记录集合。",
+      "detail": "关系数据库、文档数据库与全文检索的核心能力。因为按二级索引查找往往不带分区键，索引条目无法与主键分片对齐，在分片数据库中必须选择本地二级索引或全局二级索引来折中。",
+      "section": "sec_sharding_secondary_indexes",
+      "importance": 3,
+      "systems": ["Elasticsearch", "MongoDB", "CockroachDB", "DynamoDB"]
+    },
+    {
+      "id": "local-secondary-index",
+      "name": "本地二级索引",
+      "en": "Local Secondary Index",
+      "aliases": ["文档分区索引", "本地索引"],
+      "def": "每个分片各自独立维护仅覆盖本分片内记录的二级索引，又称按文档分区的索引。",
+      "detail": "写入时只需修改包含主记录的那单个分片，写入快且无需分布式事务；但不知道分区键查询全部结果时，必须并发查询所有分片再合并结果，易受尾部延迟放大影响且查询吞吐不随节点数增长。",
+      "section": "id166",
+      "importance": 3,
+      "systems": ["MongoDB", "Elasticsearch", "SolrCloud", "Cassandra", "Riak", "VoltDB"]
+    },
+    {
+      "id": "global-secondary-index",
+      "name": "全局二级索引",
+      "en": "Global Secondary Index",
+      "aliases": ["词条分区索引", "全局索引", "按词项分区的索引"],
+      "def": "覆盖所有分片记录并按索引词项单独切分的二级索引，又称按词项分区的索引。",
+      "detail": "单条件查询只需访问一个索引分片即可拿到倒排列表（取完整记录仍需回源多片），但多条件 AND 交集需要网络传长列表，且写入一条记录会改多个索引分片，常需分布式事务或异步更新维持同步。",
+      "section": "id167",
+      "importance": 3,
+      "systems": ["CockroachDB", "TiDB", "YugabyteDB", "DynamoDB"]
+    }
+  ],
+  "relations": [
+    { "from": "sharding", "to": "horizontal-scaling", "type": "implements", "label": "靠增加多台机器并行承担容量与写入" },
+    { "from": "sharding", "to": "replication", "type": "related", "label": "生产集群常把每个分片的副本分布到多台节点兼顾容错" },
+    { "from": "sharding", "to": "partition-key", "type": "uses", "label": "依据分区键把每条记录路由到确定分片" },
+    { "from": "sharding", "to": "distributed-transaction", "type": "causes", "label": "一次写入改多片记录需靠分布式事务保一致" },
+    { "from": "multitenancy", "to": "sharding", "type": "uses", "label": "常给租户分配独立或共享分片隔离资源和权限" },
+    { "from": "cell-based-architecture", "to": "multitenancy", "type": "implements", "label": "按租户将应用和存储打包为故障隔离单元" },
+    { "from": "sharding", "to": "data-residency", "type": "enables", "label": "区域感知分片把租户数据固定在指定司法管辖区" },
+    { "from": "key-range-sharding", "to": "sharding", "type": "is-a", "label": "按连续分区键区间划分分片的策略" },
+    { "from": "hash-sharding", "to": "sharding", "type": "is-a", "label": "先对分区键算哈希再映射分片的策略" },
+    { "from": "key-range-sharding", "to": "hash-sharding", "type": "contrasts", "label": "支持高效范围扫描但相邻写入易出热点对比打散分布" },
+    { "from": "key-range-sharding", "to": "b-tree", "type": "uses", "label": "分片内部常用 B 树或 SSTable 有序存放键" },
+    { "from": "key-range-sharding", "to": "sstable", "type": "uses", "label": "分片内部有序存储支撑范围扫描" },
+    { "from": "key-range-sharding", "to": "hot-spot", "type": "causes", "label": "时间戳等连续键写入集中时将所有流量压向单个分片" },
+    { "from": "pre-splitting", "to": "key-range-sharding", "type": "part-of", "label": "在空库上提前配好初始键范围分片" },
+    { "from": "shard-splitting", "to": "rebalancing", "type": "implements", "label": "分片超限或写热时拆成子范围再迁移负载" },
+    { "from": "shard-splitting", "to": "compaction", "type": "related", "label": "拆分需把整片重写到新文件，类似存储压实开销" },
+    { "from": "hash-mod-n", "to": "rebalancing", "type": "causes", "label": "节点数变化引起绝大多数键跨节点大规模迁移" },
+    { "from": "fixed-number-of-shards", "to": "rebalancing", "type": "solves", "label": "节点增删只搬整片不改键映射，但总片数先定死" },
+    { "from": "hash-range-sharding", "to": "key-range-sharding", "type": "uses", "label": "在哈希值空间借用范围拆分实现分片数动态伸缩" },
+    { "from": "hash-range-sharding", "to": "hash-sharding", "type": "is-a", "label": "为每个分片指定连续哈希值范围的策略" },
+    { "from": "compound-key", "to": "hash-range-sharding", "type": "solves", "label": "第一列哈希定片、后续列排序，兼顾分散写与片内范围查" },
+    { "from": "consistent-hashing", "to": "hash-sharding", "type": "is-a", "label": "分片数变动时把键迁移量压到最小的哈希映射" },
+    { "from": "rendezvous-hashing", "to": "consistent-hashing", "type": "is-a", "label": "按权重挑选节点、扩缩容迁单键的算法" },
+    { "from": "jump-consistent-hash", "to": "consistent-hashing", "type": "is-a", "label": "无状态按桶数计算且只迁必要单键的算法" },
+    { "from": "skew", "to": "hot-spot", "type": "causes", "label": "数据和请求分布不均导致个别分片负载极高" },
+    { "from": "hot-key", "to": "hot-spot", "type": "causes", "label": "单一明星键的极端流量会压垮所在分片" },
+    { "from": "hot-key-splitting", "to": "hot-key", "type": "solves", "label": "加随机前缀拆散写入热点，但读需聚合全部前缀" },
+    { "from": "automatic-rebalancing", "to": "cascading-failure", "type": "causes", "label": "误把慢节点当宕机自动挪片会雪崩式压垮剩余节点" },
+    { "from": "request-routing", "to": "service-discovery", "type": "related", "label": "类似服务发现但必须精确命中有对应分片的节点" },
+    { "from": "coordination-service", "to": "request-routing", "type": "enables", "label": "用 ZooKeeper 或 etcd 保存分片映射供路由订阅" },
+    { "from": "coordination-service", "to": "consensus", "type": "uses", "label": "依赖共识算法容错并防止协调者切换脑裂" },
+    { "from": "coordination-service", "to": "split-brain", "type": "solves", "label": "通过共识协议保证分片归属视图唯一权威" },
+    { "from": "gossip-protocol", "to": "coordination-service", "type": "contrasts", "label": "节点去中心化互传拓扑，一致性弱于共识但免单点" },
+    { "from": "local-secondary-index", "to": "secondary-index", "type": "is-a", "label": "每个分片独立建本片倒排列表的二级索引" },
+    { "from": "global-secondary-index", "to": "secondary-index", "type": "is-a", "label": "覆盖全库并按词项另行分片的二级索引" },
+    { "from": "local-secondary-index", "to": "global-secondary-index", "type": "contrasts", "label": "写单片读全片对比读单索引片写跨多片" },
+    { "from": "local-secondary-index", "to": "tail-latency-amplification", "type": "causes", "label": "无分区键查询需扇出全部分片，整体延迟受最慢节点拖累" },
+    { "from": "global-secondary-index", "to": "distributed-transaction", "type": "uses", "label": "同步更新主分片和多个索引分片常需分布式事务或异步补偿" }
+  ],
+  "comparisons": [
+    {
+      "title": "三种键值分片策略对比",
+      "section": "sec_sharding_consistent_hashing",
+      "headers": ["对比维度", "键范围分片", "固定分片哈希", "哈希范围分片"],
+      "rows": [
+        ["划分依据", "分区键排序后的连续区间", "hash(key) % 固定总片数", "hash(key) 落入的连续哈希区间"],
+        ["分区键范围查询", "高效（分片内有序且跨片连续）", "低效（键顺序被打乱，需查全片）", "低效（分区键散在各片；可借复合键做片内范围查）"],
+        ["时间序写入热点风险", "高（最新写入常全落入末尾分片）", "低（哈希把连续时间戳打散）", "低（哈希把连续时间戳打散）"],
+        ["再平衡方式", "分片超限或过热时动态拆分合并", "增删节点时在节点间整片挪动", "哈希区间超限拆分或每节点多随机区间拆分"],
+        ["代表系统", "Bigtable, HBase, CockroachDB, Vitess", "Citus, Riak, Elasticsearch, Couchbase", "DynamoDB, YugabyteDB, Cassandra, ScyllaDB"]
+      ],
+      "note": "哈希和范围可以组合：以复合键第一列作分区键打散，第二列及之后在分片内有序存储。"
+    },
+    {
+      "title": "请求路由协调方式对比",
+      "section": "sec_sharding_routing",
+      "headers": ["方案", "分片映射存放处", "容错与防脑裂", "代表系统"],
+      "rows": [
+        ["独立协调服务", "ZooKeeper 或 etcd，路由层/客户端订阅变更", "依赖 Paxos/Zab/Raft 共识算法", "HBase, SolrCloud, Kubernetes"],
+        ["内置配置服务/共识", "数据库自有配置服务器或内置 Raft 元数据组", "集群内置 Raft 等共识协议", "MongoDB (config server + mongos), TiDB, Kafka, YugabyteDB"],
+        ["流言协议", "各节点局部保存并通过节点间随机互传同步", "无强共识，容忍短暂脑裂，契合无主弱一致性", "Cassandra, ScyllaDB, Riak"]
+      ]
+    },
+    {
+      "title": "本地二级索引 vs 全局二级索引",
+      "section": "id167",
+      "headers": ["对比维度", "本地二级索引（文档分区）", "全局二级索引（词项分区）"],
+      "rows": [
+        ["索引分片方式", "随主记录一起，每个分片只索引本片记录", "独立按词项范围或词项哈希重新分片"],
+        ["单条记录写入成本", "低，只需更新包含该记录的单个分片", "高，可能跨越并更新多个索引分片"],
+        ["单条件查 ID 列表", "不知分区键时必须扇出所有分片并合并", "直接定位并只读对应的单个索引分片（取完整记录仍需读多片）"],
+        ["多条件 AND 交集", "各分片本地即可先算交集再返回少量结果", "不同词项在异片，需网络传长倒排列表后求交集"],
+        ["吞吐可伸缩性", "加分片只扩容量，全片扫描不提查询总吞吐", "读多写少且倒排列表不长时，读吞吐可扩展"],
+        ["数据一致性同步", "单分片内原子维护，天然同步", "需分布式事务同步更新，或异步更新承受陈旧读"],
+        ["代表系统", "MongoDB, Elasticsearch, Cassandra, VoltDB", "CockroachDB, TiDB, YugabyteDB, DynamoDB（兼支持两者）"]
+      ]
+    }
+  ],
+  "pitfalls": [
+    {
+      "myth": "只要把数据库拆成分片集群，性能、扩展性和高可用就一定全面超越单机。",
+      "truth": "如今单机硬件能力已经很强；分片不会自动提升容错（容错靠复制），反而引入分区键选定后难更改、跨分片查询低效以及分布式事务昂贵等重重复杂度。单机扛得住时最好别分片。",
+      "section": "sec_sharding_reasons"
+    },
+    {
+      "myth": "直接用语言自带的 Java Object.hashCode() 或 Ruby Object#hash 来算键哈希，既省事又安全。",
+      "truth": "许多语言内置哈希只为进程内内存哈希表设计，同一个键在不同进程或重启后可能算出完全不同的数值。分片必须使用 MD5、Murmur3 等跨进程、跨重启稳定的哈希函数。",
+      "section": "sec_sharding_hash"
+    },
+    {
+      "myth": "“一致性哈希”和第 6 章的副本一致性或第 8 章的 ACID 一致性一样，都能保证读写强一致。",
+      "truth": "完全无关。一致性哈希的“一致”只指增删分片时键尽量留在原分片、减少迁移量，它既不保证副本不读到旧值，也不提供事务不变式保证。",
+      "section": "sec_sharding_consistent_hashing"
+    },
+    {
+      "myth": "用上好的哈希函数或一致性哈希，所有分片和节点的请求负载就一定均匀。",
+      "truth": "哈希只能让“键的数量”大致均匀，挡不住少数热键（如数百万粉丝名人账号）带来的数据量与请求量倾斜。面对热键仍需独立分片或应用层随机前缀拆分。",
+      "section": "sec_sharding_skew"
+    },
+    {
+      "myth": "全自动再平衡配合自动失效检测是最理想的无人值守运维方案。",
+      "truth": "当某个节点因过载暂时变慢时，自动检测可能误判它宕机，触发自动再平衡把它的分片挪往他处，进一步加重其余节点负担并诱发级联失效。引入人工确认往往更安全。",
+      "section": "sec_sharding_operations"
+    },
+    {
+      "myth": "采用本地二级索引时，只要不断增加集群分片数，查询吞吐量就能线性放大。",
+      "truth": "只要查询没带分区键且需要完整匹配结果，每次查询就必须扇出给全部分片执行再合并。增加分片虽能存更多数据，却没减少任何分片参与的查询数，还会加剧尾部延迟放大。",
+      "section": "id166"
+    }
+  ],
+  "quiz": [
+    {
+      "q": "某业务目前单台高配 PostgreSQL 能平稳承受现有数据量和每秒写入，只是随着分析报表和页面读取变多，读负载偶有吃紧。按照本章建议，团队最先应该怎么改造？",
+      "options": [
+        "先不急着分片，优先利用只读副本做读伸缩，尽量继续保持单分片数据库",
+        "立刻把表按用户 ID 哈希拆成 64 个分片部署到多机上",
+        "在单台机器上拆出十个独立表分片，并用两阶段提交保一致性",
+        "立刻切到无主复制和全局二级索引，彻底废弃单机关系库"
+      ],
+      "answer": 0,
+      "explain": "分片是为突破单机数据量或写入吞吐上限准备的重型方案，会引入分区键锁定、跨片连接困难和分布式事务开销。瓶颈仅在读取吞吐时，用第 6 章的只读副本即可低成本扩展。",
+      "section": "sec_sharding_reasons"
+    },
+    {
+      "q": "一个物联网平台把传感器的测量时间戳作为唯一分区键，采用键范围分片存储时序读数。系统上线后发现，几乎所有写入压在一个节点上，其余节点完全闲着。最直接有效的键设计改造是什么？",
+      "options": [
+        "把分片边界改成按每小时固定等宽切分，防止分片太大",
+        "改用传感器 ID 拼在时间戳前面的复合键（sensor_id, timestamp），使写入打散到各传感器所在分片",
+        "给每个节点配一套独立的本地二级索引，把时间戳放进倒排列表",
+        "改用 Java 的 Object.hashCode() 对时间戳取模 10 来分散写入"
+      ],
+      "answer": 1,
+      "explain": "单用时间戳作键会让同一时刻到达的所有写入全落进当前时间分片。加上 sensor_id 作为第一部分复合键后，大量传感器的并发写入会均匀分散到不同分片，且单传感器的时间范围扫描依然高效（代价是查多传感器需分别查）。按小时切分仍会让当前小时分片过载；Object.hashCode() 跨进程不一致且模 N 再平衡极差。",
+      "section": "sec_sharding_key_range"
+    },
+    {
+      "q": "某团队用 3 台机器做缓存分片，按 hash(key) % 3 分配节点。业务上涨后扩容到 4 台机器，按 hash(key) % 4 路由，结果瞬间出现大面积缓存未命中和数据错位。问题根源和标准解法是什么？",
+      "options": [
+        "MD5 哈希位数太低，换成 SHA-256 后继续对节点数取模即可",
+        "因为哈希分片没有先做预拆分，必须等数据删空后重建集群",
+        "直接按节点数 N 取模导致 N 变化时大多数键映射同时改变；应改用远多于节点数的固定分片（只整片迁移）或哈希范围/一致性哈希",
+        "因为忘记使用流言协议同步节点的 DNS IP 地址"
+      ],
+      "answer": 2,
+      "explain": "如图 7-3 所示，hash(key) % N 把节点数直接耦合进映射公式，N 从 3 变到 4 会让绝大多数键的余数归属改变，引发大规模数据迁移。改用固定大量分片（只移动整片归属）或哈希范围动态拆分，才能在扩缩容时仅搬迁必要数据。",
+      "section": "hash-modulo-number-of-nodes"
+    },
+    {
+      "q": "一款面向中小企业的 SaaS 邮件服务选择“按租户分片”实现多租户，把绝大多数中小客户放进独立的物理或逻辑分片。下面哪一项是这种设计带来的真实好处，又哪一项是最容易踩中的后续困境？",
+      "options": [
+        "好处是自动获得跨租户报表极速连接；困境是无法对单个租户做备份恢复",
+        "好处是完全不需要考虑租户内部的数据模式迁移；困境是 GDPR 禁止导出单个分片",
+        "好处是所有租户共享同一套 B 树页缓存避免内存浪费；困境是无法控制访问权限",
+        "好处是方便按租户备份恢复、满足数据驻留与单元化故障隔离；困境是遇到超大租户单机装不下，或小租户太多合并后难以迁出"
+      ],
+      "answer": 3,
+      "explain": "按租户分片天然带来资源与权限隔离、单元化故障隔离、按租户备份恢复、GDPR 导出删除、数据驻留以及逐租户灰度模式迁移。主要挑战恰恰在于假定单租户装得进单机（超大租户需再分片）、大量小租户合并后难迁移，以及跨租户关联查询变得困难。",
+      "section": "sec_sharding_multitenancy"
+    },
+    {
+      "q": "在固定数量分片模型（例如初始化 1,000 个分片分布在 10 个节点上）下，随着集群数据总量从 1 TB 一路增长到 100 TB，最突出的架构限制是什么？",
+      "options": [
+        "每次新增节点都必须重启所有 1,000 个分片的哈希函数",
+        "分片数必须严格是 2 的幂，否则部分节点拿不到任何分片",
+        "每个分片体积会随总数据量增长 100 倍，变得过大导致故障恢复与搬迁极其沉重，而事后改分片数代价高昂",
+        "迁移分片时客户端必须全面停写直到网络传输彻底完成"
+      ],
+      "answer": 2,
+      "explain": "固定分片数的核心短板是无法适应总数据量大幅跨越多个数量级的增长：片数固定则单片大小同比例膨胀，过大拖累再平衡与恢复，而在线修改总分片数几乎等同全库重分片。故意选因数多的分片数正是为了避开 2 的幂限制；迁移期间读写仍走旧映射无需全面停写。",
+      "section": "fixed-number-of-shards"
+    },
+    {
+      "q": "一个基于哈希范围分片的订单库需要支持“按用户 ID 查某时间段内的全部订单”，既想打散不同用户的写入避免热点，又想让单个用户按时间范围扫描时只访问一个分片。表的主键该如何设计？",
+      "options": [
+        "以 (user_id, order_timestamp) 作复合键，其中仅以 user_id 作为分区键算哈希，order_timestamp 作为分片内排序列",
+        "以 (order_timestamp) 为单一分区键做键范围分片",
+        "把 user_id 和 order_timestamp 拼成字符串一起算哈希作为分区键",
+        "以 order_id 算随机哈希分片，再对 order_timestamp 建本地二级索引"
+      ],
+      "answer": 0,
+      "explain": "采用复合键并仅拿第一列 user_id 当分区键算哈希，可以把不同用户均匀打散到各分片消除全局时间热点；同时同一用户的所有订单都留在同一个分片里并按 order_timestamp 排序，使得单用户时间段查询在单个分片内高速完成。若把两列拼起来算哈希，同一用户的不同时间订单也会散到全网。",
+      "section": "sharding-by-hash-range"
+    },
+    {
+      "q": "社交网站上，某千万粉丝明星发帖引发瞬时千万级评论写入，分区键是 `post_id`。即使底层用了哈希范围分片，写请求还是把这一片所在的机器打满。如果在应用层用“两位十进制随机前缀”做热键拆分，必须同步承担哪两项代价？",
+      "options": [
+        "所有普通冷门帖子也必须同步拆成 100 份，否则哈希函数会报错",
+        "写入吞吐量不仅不会降低，反而会集中到第 00 号分片上",
+        "必须同时关闭集群的全部只读副本才能启用随机前缀",
+        "读取该热键时必须并发读取全部 100 个子键再合并结果，且需维护一套元数据账本识别哪些键被拆分"
+      ],
+      "answer": 3,
+      "explain": "给热键拼上 00~99 的两位随机前缀能把写入均摊到最多 100 个分片，但读取负载并未减轻，每次读都要查遍全部 100 个子键并合并；同时不能对所有冷门键一刀切加前缀，必须记录哪些热键启用了拆分及状态切换规则。",
+      "section": "sec_sharding_skew"
+    },
+    {
+      "q": "某集群同时开启了“全自动分片再平衡”和“自动节点失效检测”。高峰期节点 A 因 GC 和高并发暂时响应变慢，其他节点未收到心跳遂判定节点 A 宕机并自动启动再平衡。接下来最可能发生什么危险后果？",
+      "options": [
+        "节点 A 会立刻自我重启并自动清空本地残留数据，集群瞬间恢复平稳",
+        "把节点 A 的分片和流量转移到其他节点加重负担，导致其他节点相继过载变慢并被误判宕机，引发级联失效",
+        "协调服务会暂停全部写入直到人类运维人员手动登录确认节点 A 状态",
+        "流言协议会自动回滚哈希函数，把所有热键改回单机模式"
+      ],
+      "answer": 1,
+      "explain": "自动再平衡本身就要在网络和节点间搬运大量数据。把慢节点误判宕机后立即迁走它的分片，会把额外搬迁流量和原业务流量叠加到其他本已吃紧的节点上，引起滚雪球般的级联失效。因此 Couchbase、Riak 等常在最后提交一步保留人工确认。",
+      "section": "sec_sharding_operations"
+    },
+    {
+      "q": "分片数据库要让客户端把读写请求发给正确节点，常见做法由 ZooKeeper 或 etcd 维护分片到节点的权威映射，路由层订阅变更。相比之下，Cassandra 和 ScyllaDB 用流言协议在节点间传播分片分配。两者的核心取舍是什么？",
+      "options": [
+        "共识协调服务利用 Raft/Paxos 防脑裂并提供权威一致拓扑；流言协议去中心化但一致性较弱，可能短时出现脑裂，适合无主弱一致性模型",
+        "流言协议能保证所有节点在毫秒级零延迟看到完全同步的分片表，ZooKeeper 反而容易脑裂",
+        "ZooKeeper 只能用于分片感知客户端直连模式，无法配合路由层中间件使用",
+        "流言协议只能在单机多核场景下工作，无法跨服务器传输 IP 地址"
+      ],
+      "answer": 0,
+      "explain": "协调服务（ZooKeeper、etcd 或内置 Raft）依靠共识算法给出单一权威视图防止协调者故障切换脑裂；流言协议在节点间随机互传状态，集群不同部分可能暂存不一致的映射，但无主复制数据库本就容忍较弱一致性。",
+      "section": "sec_sharding_routing"
+    },
+    {
+      "q": "某二手车平台按 `car_id` 分片，并在 `color` 和 `make` 列上建了本地二级索引（文档分区索引）。当用户搜索“所有红色且品牌为福特的汽车”且不指定 `car_id` 时，查询引擎必须怎么执行？",
+      "options": [
+        "只查询存放 `color:red` 的那一个索引分片即可取得全部车辆 ID",
+        "先用 ZooKeeper 查出红车集中在哪个主分片，再只向那一个节点发送请求",
+        "把查询并发发送到全部分片，由各分片查自己本地索引并返回结果后在协调处合并，整体延迟受最慢分片拖累",
+        "在应用层遍历所有主键范围，绕过二级索引逐车检查颜色字段"
+      ],
+      "answer": 2,
+      "explain": "本地二级索引每个分片只索引自己片内的汽车，红车可能散落在任意分片中，因此需要完整结果的查询必须向全部分片广播（扇出）再合并。即使并行请求，只要一个分片变慢就会产生尾部延迟放大，且加分片无法扩大这类全片扫描的查询吞吐。",
+      "section": "id166"
+    },
+    {
+      "q": "为了避免每次查二级索引都要问遍全部分片，团队考虑在 CockroachDB 或 TiDB 里使用全局二级索引（词条分区索引）。以下哪种工作负载最容易暴露全局二级索引的短板？",
+      "options": [
+        "只有单一等值条件且返回几十条 ID 的低频写入点查",
+        "每次查询都已经明确带上主键作为过滤条件",
+        "每个租户只占用单个独立小分片且不做任何二级索引查询",
+        "高并发写入大量包含数十个词项的文档，且频繁执行带长倒排列表的多词项逻辑 AND 交集查询"
+      ],
+      "answer": 3,
+      "explain": "全局二级索引按词项单独分片：写入一条多词文档可能要同步更新散布在多个分片上的索引（常需分布式事务或承受异步滞后）；而多条件 AND 查询（如同时含多个常见词）要把分布在多个分片上的长倒排列表传过网络求交集，开销很高。单条件短列表的读多写少场景才是全局索引的主场。",
+      "section": "id167"
+    },
+    {
+      "q": "如果所使用的底层存储只提供纯粹的键值 API，开发人员想自己在应用层写一套“值到主键 ID”的二级索引，本章特意提示的最大风险是什么？",
+      "options": [
+        "应用层无法把 JSON 序列化成字节数组存进键值库",
+        "竞态条件和部分写入失败（主数据写成功而索引没更新上，或反之）极易导致索引与底层数据永久失去同步",
+        "应用层构建的索引无法用 Murmur3 计算哈希值",
+        "键值存储绝不允许单条记录的值超过 1 KB"
+      ],
+      "answer": 1,
+      "explain": "正如第 7 章“本地二级索引”警示框所述：手工在应用层同步维护两份存储（主记录和值→ID 索引映射）一旦碰上并发竞态或中间某一步写入失败，两者就会失去一致性（这也正是第 8 章讨论多对象事务的原因）。",
+      "section": "id166"
+    }
+  ],
+  "flashcards": [
+    {
+      "front": "什么时候该用复制，什么时候才该上分片？",
+      "back": "复制不管规模大小都有用（容错、离线、扩充只读）；分片是重型方案，会引入跨片查询与分布式事务复杂度，单机数据量和写入吞吐扛得住时尽量不分片。",
+      "section": "sec_sharding_reasons"
+    },
+    {
+      "front": "多租户系统采用“按租户分片”和“单元化架构”有什么收益与风险？",
+      "back": "收益：资源与权限隔离、单元内故障隔离、单租户备份恢复、GDPR 导出删除、数据驻留与灰度迁模式。风险：大租户单机装不下、大量小租户合并后难拆迁、跨租户连接困难。",
+      "section": "sec_sharding_multitenancy"
+    },
+    {
+      "front": "键范围分片为什么既高效又容易踩中写入热点？",
+      "back": "分片内按键有序（B 树或 SSTable），极其适合范围扫描；但若键是递增时间戳，实时写入全砸到当前时间对应的最新分片，形成热点。常靠“实体 ID + 时间戳”复合键打散。",
+      "section": "sec_sharding_key_range"
+    },
+    {
+      "front": "键范围分片在什么时候触发拆分，又有什么代价？",
+      "back": "常在分片体积达到上限（如 HBase 默认 10 GB）或写入吞吐持续超阈值时拆成子范围。代价是要把整片数据重写进新文件，给本已负载很高的热分片雪上加霜。",
+      "section": "rebalancing-key-range-sharded-data"
+    },
+    {
+      "front": "为什么 Java Object.hashCode() 和 Ruby Object#hash 不能用于分片？",
+      "back": "它们只面向单进程内存哈希表，同一个键在不同进程或重启后可能得出不同哈希值。分片必须采用 MD5、Murmur3 等跨进程一致的确定性哈希。",
+      "section": "sec_sharding_hash"
+    },
+    {
+      "front": "为什么不能直接用 hash(key) % N（N 为节点数）做集群分片？",
+      "back": "节点数 N 一改变，绝大多数键的余数归属都会变化，引发全集群大面积不必要的数据跨节点搬迁。",
+      "section": "hash-modulo-number-of-nodes"
+    },
+    {
+      "front": "固定数量分片方案是如何实现平滑再平衡的？短板是什么？",
+      "back": "先建远超节点数的分片（如 1,000 片），扩缩容只在节点间搬迁完整分片，键到分片的归属不变。短板是分片总数定死，数据涨十倍后单分片过大且极难在线改片数。",
+      "section": "fixed-number-of-shards"
+    },
+    {
+      "front": "按哈希范围分片相比固定数量分片解决了什么问题？Cassandra 怎么做变体？",
+      "back": "它允许对哈希区间按大小和负载动态拆分，使分片数随数据量伸缩。Cassandra/ScyllaDB 进一步把哈希空间切成与节点数成正比的随机边界区间，靠每节点多区间相互抵消不均。",
+      "section": "sharding-by-hash-range"
+    },
+    {
+      "front": "一致性哈希名称里的“一致性”到底指什么？与 CAP/ACID 有关吗？",
+      "back": "毫无关系。它仅指两件事：键尽量均分到各分片，以及分片数变化时尽量让键留在原分片、减少迁移量。",
+      "section": "sec_sharding_consistent_hashing"
+    },
+    {
+      "front": "约会哈希（HRW）和跳跃一致性哈希加节点时的迁移行为与 Cassandra 算法有何不同？",
+      "back": "Cassandra 把少数现有分片拆出子范围移交给新节点；约会哈希和跳跃一致性哈希则是从所有老节点中各抽取少量单个键直接搬到新节点。",
+      "section": "sec_sharding_consistent_hashing"
+    },
+    {
+      "front": "复合键如何把哈希打散与高效范围查询结合起来？",
+      "back": "用键的第一部分作分区键（算哈希定分片），其余列决定分片内排序。同一分区键的记录全落同一片且有序，既分散整体负载又能片内范围扫描。",
+      "section": "sharding-by-hash-range"
+    },
+    {
+      "front": "为什么一致性哈希救不了名人账号热键？应用层“热键拆分”怎么取舍？",
+      "back": "哈希只均分键数，防不住单键超高请求量。应用层给热键加两位随机前缀可把写入拆成 100 份分散，但每次读都要读全 100 个键并合并，且需账本记录哪些键被拆。",
+      "section": "sec_sharding_skew"
+    },
+    {
+      "front": "为什么全自动再平衡碰上自动失效检测容易诱发级联失效？",
+      "back": "节点过载变慢易被误判宕机，自动再平衡立即把它的分片挪往其他节点，叠加的流量和搬迁开销把其余节点也拖进过载误判循环。人工确认再平衡能避免此类运维雪崩。",
+      "section": "sec_sharding_operations"
+    },
+    {
+      "front": "分片数据库的请求路由有哪三种基本落地方式？",
+      "back": "1）连任意节点，不在本片则内部转发；2）所有请求先过分片感知的路由层中转；3）客户端自己缓存分片拓扑直连目标节点。",
+      "section": "sec_sharding_routing"
+    },
+    {
+      "front": "请求路由中的“协调服务”和“流言协议”如何处理分片映射？",
+      "back": "ZooKeeper、etcd 或内置 Raft 用共识保证映射权威防脑裂，供路由层订阅；Cassandra、Riak 等无主库则靠流言协议在节点间互传状态，容忍弱一致下的短暂脑裂。",
+      "section": "sec_sharding_routing"
+    },
+    {
+      "front": "为什么分片数据库里的二级索引这么棘手？",
+      "back": "二级索引按非分区键检索，命中的记录通常没有对齐主键分片边界，而是散布在全集群多个分片中，无法靠单个分区键直达。",
+      "section": "sec_sharding_secondary_indexes"
+    },
+    {
+      "front": "本地二级索引（文档分区索引）的读写特征与伸缩局限是什么？",
+      "back": "每个分片独立索引本片记录，写入只改单分片。但不知道分区键查询全集时必须扇出所有分片并合并，易触发尾部延迟放大，且加分片只能扩容不能提升该类查询吞吐。",
+      "section": "id166"
+    },
+    {
+      "front": "全局二级索引（词条分区索引）的读写特征与痛点是什么？",
+      "back": "按词项单独对索引分片。单条件拿 ID 只读一个索引分片（取完整记录仍需读多片）；但写单条记录可能更新多索引分片（需分布式事务或异步滞后），且多条件 AND 需跨网传输长倒排列表求交集。",
+      "section": "id167"
+    },
+    {
+      "front": "数据仓库（如 BigQuery、Snowflake、Delta Lake）里的聚簇列是什么作用？",
+      "back": "分区键决定记录归属哪个物理分区，聚簇键决定记录在分区内的物理排序，既加速分区内范围扫描，也顺带提高列式压缩率与块级过滤效率。",
+      "section": "sharding-by-hash-range"
+    },
+    {
+      "front": "单台机器上为什么 Redis、VoltDB 和 FoundationDB 也要做内部分片？",
+      "back": "通过给每个 CPU 核心运行一个单线程分片进程来充分利用多核并行能力，并顺应 NUMA 内存局部性避免跨核内存争用。",
+      "section": "sec_sharding_reasons"
+    }
+  ],
+  "systems": [
+    { "name": "Bigtable / HBase", "role": "采用自动动态拆分的键范围分片（tablet / region），HBase 默认 10 GB 拆分并可预拆分，HBase 靠 ZooKeeper 管路由" },
+    { "name": "Vitess", "role": "MySQL 分片层，采用管理员手动划分边界的键范围分片" },
+    { "name": "MongoDB", "role": "同时支持范围分片（含预拆分）与哈希范围分片，用 config server 与 mongos 路由层协调，支持本地二级索引" },
+    { "name": "CockroachDB / TiDB / YugabyteDB", "role": "分布式关系库，CockroachDB 用范围分片（range），YugabyteDB 支持手动/自动及哈希范围，三者均用内置 Raft 协调路由并实现全局二级索引" },
+    { "name": "Citus / Riak / Elasticsearch / Couchbase", "role": "采用固定数量分片方案（Riak、Couchbase 还支持建议再平衡后人工确认，Elasticsearch 和 Riak 采用本地二级索引）" },
+    { "name": "Cassandra / ScyllaDB", "role": "采用随机边界多区间哈希范围分片（vnode，默认每节点 8 或 256 个）配合 Murmur3 哈希，用流言协议传播集群拓扑并采用本地二级索引" },
+    { "name": "DynamoDB", "role": "采用可自动伸缩分片的哈希范围分片与自适应容量热度管理，同时支持本地和异步更新的全局二级索引" },
+    { "name": "Redis / VoltDB / FoundationDB", "role": "在单机上也按 CPU 核心运行单线程进程实现机内分片，FoundationDB 亦支持自动键范围分片，VoltDB 采用本地二级索引" },
+    { "name": "ZooKeeper / etcd", "role": "基于共识算法容错维护分片到节点权威映射的独立协调服务（被 HBase、SolrCloud、Kubernetes 等采用）" },
+    { "name": "BigQuery / Snowflake / Delta Lake", "role": "分析型数据仓库与湖仓，结合分区键或微分区以及聚簇列优化范围扫描与压缩过滤" }
+  ],
+  "demoIdeas": [
+    {
+      "title": "再平衡迁移量对照实验室：模 N vs 固定分片 vs 哈希范围",
+      "section": "sharding-by-hash-range",
+      "description": "展示 3 个节点与 24 条带编号记录的初始分布，点击“扩容到 4 节点”后并排动画演示三种方案需要跨越网络搬迁的数据百分比与分片拆分过程，直观看到模 N 为何触发大规模迁移、固定片数为何只挪整片。"
+    },
+    {
+      "title": "热键流量冲击与两位随机前缀拆分沙盒",
+      "section": "sec_sharding_skew",
+      "description": "提供“正常负载”“时间戳连续写入”“明星账号热键”三种流量按钮，实时渲染各分片的读写队列长度；开启“热键拆分（加随机前缀）”后观察写入压力如何摊薄到多个分片，以及读取时扇出合并的延迟变化。"
+    },
+    {
+      "title": "本地二级索引 vs 全局二级索引读写路径动画",
+      "section": "id167",
+      "description": "复现图 7-9 和图 7-10 的二手车分片模型，让读者点击“插入红车”“单条件查 color:red”“多条件查 color:red AND make:Ford”，高亮两种索引各自跨过哪些分片、消耗几次网络跳转，以及异步全局索引为何会短暂读出陈旧记录。"
+    }
+  ]
+}

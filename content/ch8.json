@@ -1,0 +1,1503 @@
+{
+  "id": "ch8",
+  "num": 8,
+  "part": "II",
+  "title": "事务",
+  "titleEn": "Transactions",
+  "tagline": "用原子性与隔离性驯服并发竞态与部分失效，权衡性能与强保证",
+  "coreQuestions": [
+    "ACID 里的原子性、一致性、隔离性和持久性各自解决什么问题，哪些承诺在实践中被弱化了？",
+    "读已提交、快照隔离和可串行化各自能防住哪些竞态条件，又会在哪些异常面前失守？",
+    "实际串行执行、两阶段锁定（2PL）和可串行化快照隔离（SSI）如何实现可串行化，各自的代价是什么？",
+    "为什么跨异构系统的两阶段提交（XA）问题重重，又该如何用数据库内部事务或幂等性替代？"
+  ],
+  "summary": "本章拆解事务如何为应用屏蔽并发竞态与部分失效。首先厘清 ACID 的真实含义，说明一致性靠应用维持而隔离性常被弱化；随后剖析读已提交与快照隔离（MVCC）能防住脏读、脏写与读偏差，却防不住丢失更新、写偏差和幻读；接着对比可串行化的三条路线：单线程串行执行、两阶段锁定（2PL）与可串行化快照隔离（SSI）；最后分析分布式两阶段提交（2PC）与协调者故障风险，解释为何内部事务可用共识容错，而跨异构系统的 XA 往往不如本地事务加幂等性。",
+  "takeaways": [
+    "事务不是自然法则，而是将并发竞态与部分失效收束为“可安全重试的中止”的编程抽象。",
+    "ACID 的原子性是失败时中止并丢弃全部写入，一致性主要靠应用维持不变式，持久性需结合刷盘、复制与备份才更稳妥。",
+    "读已提交只防脏读和脏写；快照隔离靠 MVCC 让读写互不阻塞并防住读偏差，但多数实现防不住写偏差。",
+    "隔离级别名称极具误导性：PostgreSQL 的“可重复读”和 Oracle 的“可串行化”实为快照隔离，MySQL 的“可重复读”则更弱。",
+    "丢失更新可用原子写操作、SELECT FOR UPDATE 或 CAS 防范；写偏差源于依据已过时的查询前提写入，需可串行化或显式加锁。",
+    "两阶段锁定（2PL）读写互相阻塞、尾延迟波动大；可串行化快照隔离（SSI）用乐观冲突检测在提交时裁决，兼顾可串行化与高并发。",
+    "两阶段提交（2PC）靠“参与者投是”与“协调者决定落盘”两个不归点保原子性，但协调者崩溃会让参与者长期持锁存疑。",
+    "同构的数据库内部事务可借助共识自动容错；跨异构系统的 XA 缺乏协调通道与并发联动，通常不如本地事务配合幂等表。"
+  ],
+  "sections": [
+    {
+      "id": "sec_transactions_overview",
+      "gist": "事务在关系型数据库中沿用近五十年，NewSQL 证明大规模分布也能支持事务。",
+      "points": [
+        "多数关系型数据库的事务模型沿袭 1975 年 IBM System R 的设计思路。",
+        "2000 年代末期 NoSQL 运动常以“事务无法伸缩”为由放弃或弱化事务。",
+        "CockroachDB、TiDB、Spanner、FoundationDB 等 NewSQL 把分片与共识结合，在高吞吐下仍提供 ACID。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_transactions_acid",
+      "gist": "ACID 概括了事务的四项安全保证，但不同数据库实现差异很大。",
+      "points": [
+        "1983 年 Härder 与 Reuter 提出 ACID，用来精确表述数据库的容错能力。",
+        "现实中各厂商实现细节差别很大，ACID 逐渐沦为营销用语。",
+        "非 ACID 系统自称 BASE，定义同样含糊，本质只是“不是 ACID”。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_transactions_acid_atomicity",
+      "gist": "ACID 的原子性与并发无关，核心是出错时中止事务并撤销全部写入。",
+      "points": [
+        "多线程里的原子指并发不可分，ACID 原子性则指写入中途出错可全部回滚。",
+        "事务中止后应用能确定没有任何改动生效，从而放心重试。",
+        "叫“可中止性（abortability）”比原子性更贴切。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_transactions_acid_consistency",
+      "gist": "“一致性”有至少五种含义，ACID 里的 C 指应用定义的不变式，靠应用维持。",
+      "points": [
+        "复制一致、一致快照、一致性哈希、CAP 线性一致和 ACID 一致性完全不是同一件事。",
+        "ACID 一致性要求事务前后始终满足不变式，如借贷平衡。",
+        "数据库只能用外键、唯一性、检查约束表达简单规则，复杂不变式靠应用写对事务。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_transactions_acid_isolation",
+      "gist": "隔离性防止并发事务互相干扰，经典定义是可串行化，但多数库选用弱隔离。",
+      "points": [
+        "并发修改同一记录会触发竞态条件，例如两个客户端并发递增同一计数器丢失一次加一。",
+        "可串行化承诺并发提交结果等同于逐个串行执行。",
+        "因可串行化有性能代价，许多系统默认提供弱隔离，甚至像 Oracle 把快照隔离叫成“可串行化”。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "durability",
+      "gist": "持久性承诺提交后数据不丢，但任何单点或单副本方案都没有绝对保证。",
+      "points": [
+        "单节点靠 WAL 和 fsync 刷盘防断电丢数，复制库需等足够副本确认。",
+        "SSD 断电违约、固件缺陷、关联故障与静默数据损坏都可能击穿单一防线。",
+        "需要把本地落盘、远程复制与历史备份组合起来降低丢失风险。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_transactions_multi_object",
+      "gist": "多对象事务把同步修改的多次读写绑定在一条连接上，做到全有或全无。",
+      "points": [
+        "反规范化字段（如新邮件与未读计数）需要原子性与隔离性防止露出一半更新。",
+        "关系型数据库通常用同一 TCP 连接上的 BEGIN 到 COMMIT 划定事务边界。",
+        "多数非关系数据库的 multi-put API 缺少事务语义，可能停在半更新状态。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_transactions_single_object",
+      "gist": "存储引擎普遍在单对象层面提供原子性与隔离性，但这不等于多对象事务。",
+      "points": [
+        "写入单份 20 KB JSON 时，写盘日志和单对象锁能防残片、新旧混杂和半更新读。",
+        "原子递增和条件写入（CAS）可避免单对象上的读取-修改-写入竞态。",
+        "Cassandra、ScyllaDB 的“轻量级事务”只管单对象线性一致，不管跨对象操作。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_transactions_need",
+      "gist": "外键引用、反规范化文档和二级索引更新都高度依赖多对象事务。",
+      "points": [
+        "外键和图的边插入相互引用记录时，必须同时生效才不会悬空。",
+        "文档模型缺少连接迫使数据反规范化，更新时要同时修改多份文档。",
+        "二级索引在事务视角下就是独立对象，没有隔离会让记录与索引脱节。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "handling-errors-and-aborts",
+      "gist": "事务中止的意义在于安全重试，但重试需警惕重复执行、过载和外部副作用。",
+      "points": [
+        "无主复制系统多走“尽力而为”，出错不回滚；很多 ORM 也不自动重试中止事务。",
+        "提交确认丢包时重试会重复执行；过载争用时盲目重试会放大故障，需限次和退避。",
+        "只有瞬态错误值得重试，且数据库外副作用（如发邮件）不会随数据库一起回滚。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_transactions_isolation_levels",
+      "gist": "弱隔离只防部分竞态，隐蔽缺陷在实际财务与高并发攻击下后果严重。",
+      "points": [
+        "并发缺陷仅在罕见时序下触发，极难靠常规测试覆盖，却能被高并发请求故意打穿。",
+        "许多自称“ACID”的关系型数据库默认也采用弱隔离级别。",
+        "选型前必须弄清每种弱隔离能防什么、不能防什么。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_transactions_read_committed",
+      "gist": "读已提交是最基础的隔离级别：只读已提交数据，只覆盖已提交数据。",
+      "points": [
+        "两条核心保证分别是无脏读和无脏写。",
+        "更弱的读未提交只防脏写，不防脏读。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "no-dirty-reads",
+      "gist": "防脏读让事务的写入直到提交才同时对外可见，避免读到半截更新或被回滚的数据。",
+      "points": [
+        "读到未提交的多行更新会看到不一致的中间状态。",
+        "读到后来被中止回滚的写入，会迫使后续依赖它的事务一起级联中止。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_transactions_dirty_write",
+      "gist": "防脏写推迟对未提交行的新写入，但挡不住前一个事务提交后才发生的丢失更新。",
+      "points": [
+        "没有防脏写时，两笔并发购车可能把商品归 Bryce 却把发票开给 Aaliyah。",
+        "同一行未提交前不允许第二个写事务覆盖。",
+        "图 8-1 的并发递增在提交后覆写，不算脏写，读已提交防不住。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_transactions_read_committed_impl",
+      "gist": "读已提交常用行级写锁防脏写，靠保留新旧两个已提交/未提交版本防脏读。",
+      "points": [
+        "它是 Oracle、PostgreSQL、SQL Server 等数据库的默认隔离级别。",
+        "用读锁防脏读会让长写事务堵死大量只读请求，破坏响应时间和可运维性。",
+        "主流实现保留旧的已提交值给并发读返回，仅少数系统（如 Db2）用锁防脏读。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_transactions_snapshot_isolation",
+      "gist": "快照隔离让每个事务只看到开始时刻的已提交一致快照，消除读偏差。",
+      "points": [
+        "读已提交下跨两个账户查总余额时，可能看到转账中间态（少 100 美元），即读偏差。",
+        "长时间的备份、分析查询和完整性检查无法容忍哪怕暂时的读偏差。",
+        "PostgreSQL、MySQL InnoDB、Oracle、SQL Server、TiDB、Aurora DSQL 均提供快照隔离或其变体。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_transactions_snapshot_impl",
+      "gist": "MVCC 为每行保留多个带事务 ID 标记的版本，做到读不阻塞写、写不阻塞读。",
+      "points": [
+        "写锁仍用来防脏写，但读操作不拿任何锁，不阻塞长查询也不被长查询阻塞。",
+        "PostgreSQL 用递增的 txid 和每行的 inserted_by、deleted_by 标记版本。",
+        "更新等价于标记旧行删除并插入新行，旧版本由后台垃圾收集（如 vacuum）清理。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_transactions_mvcc_visibility",
+      "gist": "MVCC 根据读事务开始时活跃事务列表与事务 ID 大小过滤版本，呈现冻结快照。",
+      "points": [
+        "读事务开始时仍在跑的事务、晚于自己开始的事务以及已中止事务的写入一律不可见。",
+        "一行仅当“插入者已提交且尚未被在读前已提交的事务删除”时才可见。",
+        "因从不原地覆写，长事务维持一致快照的开销很小。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "indexes-and-snapshot-isolation",
+      "gist": "MVCC 索引通常指向版本链并沿链过滤；不可变 B 树则把每次修改变成新树根。",
+      "points": [
+        "常见做法是索引指向某一行版本，查询顺着链表找到对当前事务可见的版本。",
+        "PostgreSQL 在新旧版本同页时可跳过索引更新，有些库只存差异省空间。",
+        "CouchDB、Datomic、LMDB 用写时复制的不可变 B 树，每个新树根天然就是一致快照。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "snapshot-isolation-repeatable-read-and-naming-confusion",
+      "gist": "“可重复读”在各家数据库含义完全不同，不能凭隔离级别名字判断行为。",
+      "points": [
+        "1975 年 SQL 标准没有快照隔离，定义模糊的“可重复读”导致各厂商各自解读。",
+        "PostgreSQL 的可重复读是快照隔离；MySQL InnoDB 的可重复读比快照隔离更弱。",
+        "Oracle 用“可串行化”称呼快照隔离，IBM Db2 用“可重复读”称呼可串行化。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_transactions_lost_update",
+      "gist": "并发执行读取-修改-写入循环时，后写覆盖前写的结果，造成丢失更新。",
+      "points": [
+        "常见于递增计数器、改写 JSON 列表和两人同时保存同一 wiki 页面。",
+        "前一个事务已提交后再覆盖，因此读已提交的防脏写机制抓不到它。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "atomic-write-operations",
+      "gist": "能用数据库内置原子写操作时应优先使用，避免手写或 ORM 生成读-改-写循环。",
+      "points": [
+        "如 UPDATE SET value = value + 1、MongoDB 局部文档更新和 Redis 原子操作。",
+        "底层靠读时加排他锁或单线程串行执行保证并发安全。",
+        "ORM 极易在应用层拉出对象修改后写回，埋下难以测试的丢失更新缺陷。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "explicit-locking",
+      "gist": "原子写不够用时，应用可用 SELECT FOR UPDATE 显式锁住待更新行。",
+      "points": [
+        "先查出棋子并加 FOR UPDATE 锁，校验走法后再更新，迫使并发事务排队。",
+        "缺点是代码里容易漏加锁，且多对象加锁会引发死锁。",
+        "数据库会自动检测死锁并中止其中一方，由应用重试。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "automatically-detecting-lost-updates",
+      "gist": "部分快照隔离实现能自动检测并发读-改-写冲突并中止一方，应用无需特殊写法。",
+      "points": [
+        "允许循环并行，事务管理器在提交前发现丢失更新就中止冲突事务。",
+        "PostgreSQL 可重复读、Oracle 可串行化、SQL Server 快照隔离支持；MySQL InnoDB 不支持。",
+        "不依赖开发者记着加锁，但应用仍需处理中止重试。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_transactions_compare_and_set",
+      "gist": "无事务库常用 CAS 条件写入防丢失更新，MVCC 下需留意可见性。",
+      "points": [
+        "仅当旧值或版本号列未变化时才执行更新，否则返回零行影响由应用重试。",
+        "有些 MVCC 实现允许 UPDATE 的 WHERE 子句看到快照外他人刚提交的新值，否则 CAS 会失效。",
+        "具体安不安全取决于数据库实现。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "conflict-resolution-and-replication",
+      "gist": "多主与无主复制没有唯一最新副本，锁和 CAS 失效，需靠可交换合并防丢更新。",
+      "points": [
+        "并发写入在不同副本产生兄弟值后，应由应用或 CRDT 合并。",
+        "可交换操作（加计数、向集合添元素）合并后不丢更新，但 CAS 无法做成可交换。",
+        "许多复制库默认的 LWW（最后写入胜出）会直接丢弃并发更新。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_transactions_write_skew",
+      "gist": "两个事务读取同一前提后各自修改不同对象，导致跨对象不变式被打破，即写偏差。",
+      "points": [
+        "两名值班医生同时查询“至少两人值班”后各自退出，提交后变成零人值班。",
+        "写偏差改的是不同行，所以既不是脏写也不是丢失更新。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "characterizing-write-skew",
+      "gist": "写偏差是丢失更新的推广，绝大多数快照隔离实现都不会自动检测它。",
+      "points": [
+        "单对象原子操作和只检测同对象冲突的丢失更新检测对写偏差无效。",
+        "PostgreSQL、MySQL、Oracle、SQL Server 的快照/可重复读级别都防不住写偏差。",
+        "不用可串行化时，只能用触发器、物化视图或显式 SELECT FOR UPDATE 锁住全部依赖行。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "more-examples-of-write-skew",
+      "gist": "会议室重复预订、棋盘撞格、抢注用户名和双重消费都是写偏差的常见场景。",
+      "points": [
+        "先查某房间某时段没预订再插入，快照隔离下两个事务会同时插入重叠预订。",
+        "先插入暂定支出再查余额是否足够，并发下可能花超余额。",
+        "抢注用户名这类单列唯一场景可用唯一性约束防住，其余往往需要可串行化。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_transactions_phantom",
+      "gist": "一个事务的写入改变了另一个事务搜索条件的结果，这种幻读会引发无行可锁的写偏差。",
+      "points": [
+        "共同套路是先 SELECT 检查条件，再据此写入，最后改掉了原 SELECT 的前提。",
+        "会议室预订或用户名抢注检查的是“不存在任何行”，FOR UPDATE 找不到行去加锁。",
+        "快照隔离能防只读查询里的幻读，却防不住这种读写事务里的幻读写偏差。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "materializing-conflicts",
+      "gist": "物化冲突通过预先建好锁行表来为幻读提供可锁对象，但极丑陋易错，仅作最后手段。",
+      "points": [
+        "例如预先生成未来半年全部房间与 15 分钟时段的组合行，预订前用 FOR UPDATE 锁定对应组合。",
+        "把并发控制渗入业务数据模型，难以设计和维护，应优先用可串行化替代。"
+      ],
+      "importance": 1
+    },
+    {
+      "id": "sec_transactions_serializability",
+      "gist": "可串行化是最强隔离级别，保证并发结果等价于串行执行，能彻底消灭所有竞态。",
+      "points": [
+        "弱隔离下仅靠读应用代码和常规测试几乎无法排查隐蔽竞态。",
+        "可串行化让每个单跑正确的事务在并发下也必然正确。",
+        "主流实现有三种：实际串行执行、两阶段锁定（2PL）与可串行化快照隔离（SSI）。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_transactions_serial",
+      "gist": "实际串行执行把事务放到单线程里逐个跑，彻底省掉锁开销，但吞吐受限于单核。",
+      "points": [
+        "大内存普及和 OLTP 事务短小两大变化，让 2000 年代后的系统能跑通单线程串行执行。",
+        "长分析查询可放到循环外用快照隔离跑在一致快照上。",
+        "VoltDB/H-Store、Redis、Datomic 采用此路线，省去锁协调开销但受单核上限约束。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "encapsulating-transactions-in-stored-procedures",
+      "gist": "单线程串行引擎禁止交互式事务，必须把整个事务封装成存储过程。",
+      "points": [
+        "交互式多语句事务把时间浪费在网络往返上，单线程一次跑一个会拖垮吞吐。",
+        "禁止事务内等待人工输入，Web 应用通常把事务限定在单次 HTTP 请求内。",
+        "存储过程把整段逻辑一次发给数据库，在内存里无阻塞一次跑完。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_transactions_stored_proc_tradeoffs",
+      "gist": "现代内存库用通用语言写存储过程，还借确定性执行做状态机复制。",
+      "points": [
+        "传统存储过程受限于老旧专用语言、难调试部署、难监控及多租户安全风险。",
+        "VoltDB（Java/Groovy）、Datomic（Java/Clojure）、Redis（Lua）改用通用语言克服旧弊。",
+        "VoltDB 要求存储过程保持确定性，直接在各副本重放过程实现状态机复制。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sharding",
+      "gist": "单线程串行库可按分片给每核配一个线程扩展吞吐，但跨分片事务会急剧拉低性能。",
+      "points": [
+        "若事务仅触及单个分片，吞吐量可随 CPU 核数和机器数线性扩展。",
+        "一旦跨分片就必须在多个分片间同步步调，VoltDB 跨分片写入仅约每秒 1,000 次且加机器无效。",
+        "带有多个二级索引的数据往往很难限制在单分片内。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "summary-of-serial-execution",
+      "gist": "实际串行执行适合事务短、热数据全在内存、且能单核扛住或按单分片执行的场景。",
+      "points": [
+        "单个慢事务就会阻塞整条队列，且一旦落盘读冷数据性能骤降。",
+        "跨分片事务虽能实现，但吞吐极难扩展。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_transactions_2pl",
+      "gist": "两阶段锁定（2PL）长期是可串行化的标准算法，核心是写阻塞读且读也阻塞写。",
+      "points": [
+        "与只解决原子提交的 2PC 不同，2PL（强严格 2PL）用来实现可串行化隔离。",
+        "只要某对象上有读或写操作，冲突方（写阻塞读与写，读阻塞写）就必须等到事务结束。",
+        "与快照隔离“读写互不阻塞”正相反，2PL 能防住丢失更新、写偏差等一切竞态。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "implementation-of-two-phase-locking",
+      "gist": "2PL 用共享锁和独占锁并在提交或中止时才统一放锁，并发度高时容易发生死锁。",
+      "points": [
+        "MySQL InnoDB、SQL Server 的可串行化以及 Db2 的可重复读均使用 2PL。",
+        "读拿共享锁、写拿独占锁，先读后写需升级锁；执行期加锁，结束时一并释放（两阶段）。",
+        "等待链成环导致死锁时，数据库自动中止一方并交由应用重试。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "performance-of-two-phase-locking",
+      "gist": "2PL 因阻塞严重导致高百分位尾延迟极不稳定，全表只读扫描甚至能堵死所有写入。",
+      "points": [
+        "性能劣势不仅来自加放锁开销，更在于大量并发事务被迫互相等待。",
+        "大表备份或分析需要整表共享锁，扫描期间该表完全无法写入。",
+        "死锁频发使事务不断中止从头重做，进一步浪费算力。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "predicate-locks",
+      "gist": "谓词锁把锁挂在查询条件而非具体行上，能锁住尚未存在但未来可能插入的幻读行。",
+      "points": [
+        "读取时对搜索条件加共享谓词锁，写入时检查新旧值是否匹配任何现有谓词锁。",
+        "2PL 搭配谓词锁即可防住会议室预订这类不存在行的幻读写偏差。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_transactions_2pl_range",
+      "gist": "真实数据库用索引范围锁近似谓词锁，宁可多锁一点范围也要换取极低的检查开销。",
+      "points": [
+        "直接扫描全部活跃谓词锁太慢，放宽条件锁更大的对象集合在安全性上完全等价。",
+        "把共享锁挂在 room_id 或时间索引项/值域上，并发写索引同一位置就会被挡住。",
+        "若查询列没有合适索引，只能退化成安全但慢的表级共享锁。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_transactions_ssi",
+      "gist": "可串行化快照隔离（SSI）用较小的开销在快照隔离之上实现了完整可串行化。",
+      "points": [
+        "2008 年提出，已被 PostgreSQL、Hekaton、HyPer、CockroachDB、FoundationDB、BadgerDB 等采用。",
+        "打破了“可串行化必然慢或无法扩展”的困局。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "pessimistic-versus-optimistic-concurrency-control",
+      "gist": "2PL 是遇险就等的悲观控制，SSI 则是先跑、提交时再验冲突的乐观并发控制。",
+      "points": [
+        "2PL 像互斥锁遇潜在冲突就阻塞；实际串行执行则是把悲观推到单核/单分片独占。",
+        "乐观控制在低争用、系统有余量时明显胜出，但在高争用下会因大量中止重试而恶化。",
+        "可交换原子操作能减少争用；SSI 在一致快照基础上增加读写冲突检测。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "decisions-based-on-an-outdated-premise",
+      "gist": "SSI 假定查询结果是后续写入的前提，只要前提变化就必须中止，重点盯两类时序。",
+      "points": [
+        "数据库无法猜应用怎么用查询结果，只能假定前提一旦过期写入就可能不成立。",
+        "需要捕捉两类事件：读到了过时的 MVCC 版本（写先于读）、读完后被其他事务改写（写后于读）。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "detecting-stale-mvcc-reads",
+      "gist": "SSI 记下被 MVCC 跳过的未提交写，提交时若对方已提交才中止。",
+      "points": [
+        "读到旧版本时不立刻中止，因为当前事务可能是只读事务，且跳过那个写事务也可能最终中止。",
+        "推迟到提交时裁决，保留了快照隔离对长只读事务友好的优势。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_detecting_writes_affect_reads",
+      "gist": "SSI 在索引上记下非阻塞的读取标记，写入时互相通知，先提交者胜、后提交者中止。",
+      "points": [
+        "类似索引范围锁在索引项上记录谁读过（无索引则在表级记录），但完全不阻塞并发写入。",
+        "写入就像触发警戒线，通知受影响范围的读事务“前提可能过期”。",
+        "并发事务都结束后即可忘掉这些标记，只有第一个提交时另一方未提交才能成功。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "performance-of-serializable-snapshot-isolation",
+      "gist": "SSI 读写不阻塞、延迟稳定且能跨机扩展，但要求读写事务短小。",
+      "points": [
+        "跟踪粒度需要在记账开销和误杀中止率之间权衡，PostgreSQL 用理论优化减少了误杀。",
+        "长只读查询照旧无锁跑在一致快照上，FoundationDB 还把冲突检测分散到了多台机器。",
+        "长读写事务容易撞车中止，因此读写事务仍需短小，但 SSI 对慢事务的容忍度仍远好于 2PL。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_transactions_distributed",
+      "gist": "分布式事务的难点在原子性：节点不能单独提交，否则部分成功部分失败后无法撤回。",
+      "points": [
+        "单节点靠 WAL 上写完数据再落盘提交记录的顺序，由一块磁盘控制器保证原子性。",
+        "跨分片或多节点（如全局二级索引）各自提交会因冲突、丢包或崩溃出现部分提交。",
+        "一旦某个节点提交，其结果已对其他事务可见，无法事后撤回，必须用原子提交协议。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_transactions_2pc",
+      "gist": "两阶段提交（2PC）引入协调者，把提交拆成准备投票和正式决断两阶段。",
+      "points": [
+        "协调者可内嵌为应用库，也可独立部署（Narayana、JOTM、BTM、MSDTC）。",
+        "Phase 1 询问所有参与者能否提交；全投“是”才在 Phase 2 发提交，否则发中止。",
+        "如同西方婚礼牧师征询双方“我愿意”后才宣布成婚。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "a-system-of-promises",
+      "gist": "2PC 靠“参与者投是即放弃反悔权”和“协调者决断落盘”两个不归点保证原子性。",
+      "points": [
+        "参与者收到 prepare 后必须把数据刷盘并查清冲突，确保之后任何情况下都能提交才回答“是”。",
+        "协调者收齐投票后将最终裁决写入磁盘日志，这一刻即为提交点，之后只能无限重试直到全员执行。",
+        "投“是”后即使参与者崩溃，重启也必须履约提交。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "coordinator-failure",
+      "gist": "协调者在参与者投“是”后崩溃，参与者既不能私自提交也不能回滚，陷入存疑等待。",
+      "points": [
+        "prepare 前协调者挂掉参与者可安全中止；投“是”后就失去了单方面中止权。",
+        "超时毫无用处，擅自提交或中止都会和另一节点的状态撕裂。",
+        "必须等协调者恢复并读取本地日志裁决；归根结底 2PC 依赖协调者的单节点原子提交。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "three-phase-commit",
+      "gist": "三阶段提交（3PC）试图消除阻塞，但依赖有界延迟假设，现实不成立。",
+      "points": [
+        "因等待协调者恢复会卡住，2PC 属于阻塞式原子提交协议。",
+        "现实系统普遍有无限网络延迟和进程暂停，3PC 靠超时判断会破坏原子性。",
+        "工程实践更倾向用容错共识协议替换单节点协调者。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_transactions_xa",
+      "gist": "分布式事务代价高且运维复杂，分析时必须区分数据库内部事务与跨异构系统的事务。",
+      "points": [
+        "2PC 的主要额外开销来自崩溃恢复必需的强制 fsync 刷盘和额外网络往返。",
+        "数据库内部事务运行同款软件可深度优化；跨不同技术栈的异构事务则极其棘手。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_transactions_exactly_once",
+      "gist": "跨代理与数据库的原子提交可保恰好一次，前提是各方都支持 2PC。",
+      "points": [
+        "仅当业务库事务提交成功才确认消息消费，否则两者一并回滚并由代理重投。",
+        "只要副作用里包含不支持原子提交的系统（如邮件服务器），重试仍会产生重复副作用。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "xa-transactions",
+      "gist": "X/Open XA 是跨异构 2PC 标准，协调者常作应用库并将日志落本地盘。",
+      "points": [
+        "1991 年发布的 C API（Java 里通过 JTA/JDBC/JMS 绑定），主流关系库和 MQ 多有支持。",
+        "协调者嵌在应用进程里，应用进程或机器一挂，协调者和日志就一起失联。",
+        "数据库不能直连协调者，只能干等那台应用服务器重启并读取本地日志回调。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "holding-locks-while-in-doubt",
+      "gist": "存疑事务在收到协调者最终指令前绝不能放锁，会把相关数据长期甚至永久锁死。",
+      "points": [
+        "读已提交下持有改过行的排他锁，2PL 下还持有读过行的共享锁。",
+        "协调者宕机 20 分钟锁就握 20 分钟；本地日志丢失则锁永远不放，拖垮大面积业务。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "recovering-from-coordinator-failure",
+      "gist": "日志损坏会产生孤立存疑事务，重启数据库也得保锁，只能人工介入或冒险用启发式决策。",
+      "points": [
+        "正确的 2PC 必须跨数据库重启保留存疑锁，否则会违背原子性。",
+        "管理员不得不在故障高压下逐个比对参与者状态再手工同步提交或回滚。",
+        "XA 的“启发式决策”允许参与者擅自决定，本质上是破坏原子性的紧急逃生舱。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "problems-with-xa-transactions",
+      "gist": "XA 让应用代码成为单点，且因迁就最低公分母无法做跨系统死锁或 SSI。",
+      "points": [
+        "应用服务器本地磁盘承担了关键持久状态，不能随意销毁替换。",
+        "因协调者必须经应用驱动传话，就算复制协调者，应用代码本身也仍是单点故障。",
+        "无法跨异构系统交换锁等待图做死锁检测，也无法协同支持 SSI。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_transactions_internal",
+      "gist": "同构的数据库内部事务绕开最低公分母陷阱，靠共识复制稳定运行。",
+      "points": [
+        "CockroachDB、TiDB、Spanner、FoundationDB、YugabyteDB 和 Kafka 都支持内部事务。",
+        "协调者可高可用复制并自动切换，且直连分片通信，无需应用代码居中转手。",
+        "可与分布式并发控制深度集成，实现跨分片死锁检测、一致快照甚至跨分片 SSI。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "exactly-once-message-processing-revisited",
+      "gist": "用已处理消息 ID 表加唯一性约束把消费做成幂等，只靠本地事务就能实现恰好一次。",
+      "points": [
+        "同一本地事务里插入消息 ID 并完成业务写入，提交后再 ack 代理，最后再删旧 ID。",
+        "提交前挂会重投，提交后未 ack 挂会查到 ID 直接 ack 跳过，并发重试会被唯一性约束挡住。",
+        "若业务跨分片，仍可借助数据库内部分布式事务保持跨分片原子性，Kafka Streams 也用类似思路。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "summary",
+      "gist": "事务把故障收束为中止重试；单机首选 SSI，分布式用内部事务或幂等。",
+      "points": [
+        "脏读、脏写、读偏差、丢失更新、写偏差与幻读只有可串行化能全防，弱隔离需应用补锁或约束。",
+        "可串行化三条路径中，SSI 靠乐观非阻塞检测同时避开串行执行的单核限制和 2PL 的阻塞短板。",
+        "同构分布式事务靠共识运行良好，异构场景多用本地事务加幂等性替代脆弱的 XA 2PC。"
+      ],
+      "importance": 3
+    }
+  ],
+  "concepts": [
+    {
+      "id": "transaction",
+      "name": "事务",
+      "en": "Transaction",
+      "aliases": ["ACID 事务"],
+      "def": "应用将多次读写打包成一个逻辑单元，要么全部提交生效，要么全部中止回滚的数据库抽象。",
+      "detail": "事务旨在简化应用编程模型，让开发者不必亲自处理网络中断、进程崩溃和并发竞态等部分失效问题。遇到错误时数据库直接中止事务并撤销所有写入，应用可以安全重试。",
+      "section": "sec_transactions_overview",
+      "importance": 3,
+      "systems": ["IBM System R", "PostgreSQL", "MySQL", "CockroachDB", "Spanner"]
+    },
+    {
+      "id": "acid",
+      "name": "ACID",
+      "en": "Atomicity, Consistency, Isolation, Durability",
+      "aliases": [],
+      "def": "概括事务四项安全保证的缩写词：原子性、一致性、隔离性与持久性。",
+      "detail": "由 Theo Härder 和 Andreas Reuter 在 1983 年提出，用来精确描述数据库容错能力。但实践中各家对隔离性等承诺实现差异极大，许多自称 ACID 的系统默认也只用弱隔离。",
+      "section": "sec_transactions_acid",
+      "importance": 3,
+      "systems": ["PostgreSQL", "Oracle Database", "MySQL", "SQL Server"]
+    },
+    {
+      "id": "atomicity",
+      "name": "原子性",
+      "en": "Atomicity",
+      "aliases": ["可中止性", "abortability"],
+      "def": "事务在中途遭遇故障或约束违规时自动中止，并丢弃或回滚它此前完成的全部写入。",
+      "detail": "不同于多线程编程里“并发不可见中间态”的语义，ACID 原子性解决的是部分失效后的错误恢复。有了原子性，应用收到中止通知就能确定没有任何变更落地，从而放心重试。",
+      "section": "sec_transactions_acid_atomicity",
+      "importance": 3,
+      "systems": ["PostgreSQL", "MySQL", "FoundationDB"]
+    },
+    {
+      "id": "consistency-acid",
+      "name": "一致性（ACID 中的 C）",
+      "en": "Consistency (ACID)",
+      "aliases": ["不变式"],
+      "def": "应用层定义的关于数据的特定断言（不变式）在事务开始前与提交后始终成立。",
+      "detail": "例如会计系统的借贷平衡。数据库只能通过外键、唯一性约束、检查约束或触发器强制执行部分简单规则，复杂不变式往往仍需应用把事务写对，因此 C 主要依赖应用而非数据库本身。",
+      "section": "sec_transactions_acid_consistency",
+      "importance": 3,
+      "systems": ["PostgreSQL", "Oracle Database"]
+    },
+    {
+      "id": "isolation",
+      "name": "隔离性",
+      "en": "Isolation",
+      "aliases": ["事务隔离"],
+      "def": "并发执行的多个事务彼此隔开、互不干扰，避免暴露半更新状态或引发竞态条件。",
+      "detail": "经典教科书将其形式化为可串行化，但因性能代价，现实数据库普遍提供读已提交、快照隔离等弱隔离级别，只防范一部分并发异常。",
+      "section": "sec_transactions_acid_isolation",
+      "importance": 3,
+      "systems": ["PostgreSQL", "MySQL", "Oracle Database", "SQL Server"]
+    },
+    {
+      "id": "durability",
+      "name": "持久性",
+      "en": "Durability",
+      "aliases": [],
+      "def": "事务一旦向客户端报告提交成功，其写入的数据不会因崩溃、断电或硬件故障而丢失。",
+      "detail": "单节点数据库通常依靠 WAL 预写日志与 fsync 刷盘实现，复制数据库则需等写入同步到足够数量的副本节点。实践中没有绝对完美的持久性，常需落盘、复制与备份多层叠加。",
+      "section": "durability",
+      "importance": 3,
+      "systems": ["PostgreSQL", "SQL Server"]
+    },
+    {
+      "id": "base",
+      "name": "BASE",
+      "en": "Basically Available, Soft State, Eventual Consistency",
+      "aliases": [],
+      "def": "常用于描述非 ACID 系统的模糊缩写：基本可用、软状态与最终一致性。",
+      "detail": "在 NoSQL 兴起时被用来与 ACID 相对照，但定义比 ACID 更缺乏精确约束，实践中通常仅意味着“不提供 ACID 事务保证”。",
+      "section": "sec_transactions_acid",
+      "importance": 1,
+      "systems": []
+    },
+    {
+      "id": "read-committed",
+      "name": "读已提交",
+      "en": "Read Committed",
+      "aliases": [],
+      "def": "最基础的隔离级别，只保证两点：读时只能看到已提交数据，写时只能覆盖已提交数据。",
+      "detail": "读已提交能防止脏读和脏写，是 Oracle、PostgreSQL 和 SQL Server 的默认隔离级别。但它允许读偏差，也防不住并发更新带来的丢失更新和写偏差。",
+      "section": "sec_transactions_read_committed",
+      "importance": 3,
+      "systems": ["Oracle Database", "PostgreSQL", "SQL Server", "IBM Db2"]
+    },
+    {
+      "id": "dirty-read",
+      "name": "脏读",
+      "en": "Dirty Read",
+      "aliases": [],
+      "def": "一个事务读到了另一个事务尚未提交（或之后可能被中止回滚）的写入数据。",
+      "detail": "脏读会让读者看到多对象事务只改到一半的矛盾状态，或读到最终回滚的数据从而触发级联中止。读已提交及以上隔离级别靠写锁或保留旧已提交版本来防止脏读。",
+      "section": "no-dirty-reads",
+      "importance": 2,
+      "systems": ["PostgreSQL", "SQL Server", "IBM Db2"]
+    },
+    {
+      "id": "dirty-write",
+      "name": "脏写",
+      "en": "Dirty Write",
+      "aliases": [],
+      "def": "一个事务覆盖了另一个尚未提交事务写入的数据，导致多事务写入交错损坏一致状态。",
+      "detail": "例如两笔并发购车各自胜出一张表，结果车归甲而发票归乙。几乎所有带事务语义的数据库都会用行级写锁防止脏写。",
+      "section": "sec_transactions_dirty_write",
+      "importance": 2,
+      "systems": ["PostgreSQL", "MySQL", "Oracle Database", "SQL Server"]
+    },
+    {
+      "id": "snapshot-isolation",
+      "name": "快照隔离",
+      "en": "Snapshot Isolation",
+      "aliases": ["一致快照"],
+      "def": "每个事务从其开始时刻已提交数据的一致快照读取，执行期间不受其他事务新提交修改的影响。",
+      "detail": "快照隔离消除了读偏差，让长查询、备份与完整性检查能在冻结一致的数据视图上无锁运行。多数数据库通过多版本并发控制（MVCC）实现，写不阻塞读、读不阻塞写，但仍防不住写偏差。",
+      "section": "sec_transactions_snapshot_isolation",
+      "importance": 3,
+      "systems": ["PostgreSQL", "Oracle Database", "SQL Server", "TiDB", "Aurora DSQL"]
+    },
+    {
+      "id": "repeatable-read",
+      "name": "可重复读",
+      "en": "Repeatable Read",
+      "aliases": [],
+      "def": "源自 1975 年 SQL 标准的模糊隔离级别名称，在不同数据库中有截然不同的实际保证。",
+      "detail": "因 SQL 标准早于快照隔离且定义不清，各厂商各自套用名称：PostgreSQL 用它指快照隔离，MySQL InnoDB 的可重复读弱于快照隔离，IBM Db2 则用它指可串行化。",
+      "section": "snapshot-isolation-repeatable-read-and-naming-confusion",
+      "importance": 2,
+      "systems": ["PostgreSQL", "MySQL", "IBM Db2"]
+    },
+    {
+      "id": "read-skew",
+      "name": "读偏差（不可重复读）",
+      "en": "Read Skew / Nonrepeatable Read",
+      "aliases": ["不可重复读"],
+      "def": "同一事务先后读取不同对象时，刚好撞上并发转账等修改跨过其间，看到时间点不一致的整体状态。",
+      "detail": "在读已提交下，虽然每次读到的单行都已提交，但两笔余额合起来可能“少了一笔钱”。快照隔离通过冻结事务开始时的一致视图彻底消除读偏差。",
+      "section": "sec_transactions_snapshot_isolation",
+      "importance": 2,
+      "systems": ["PostgreSQL", "Oracle Database", "SQL Server"]
+    },
+    {
+      "id": "mvcc",
+      "name": "多版本并发控制 MVCC",
+      "en": "Multi-Version Concurrency Control",
+      "aliases": ["MVCC"],
+      "def": "为同一行数据保留多个带有事务 ID 标记的历史版本，以支持读写互不阻塞的一致快照读。",
+      "detail": "在 PostgreSQL 等实现中，更新拆成对旧版本打删除标记并插入新版本，查询依据自身开始时的活跃事务列表和 txid 过滤可见版本，旧死行由垃圾收集进程异步回收。",
+      "section": "sec_transactions_snapshot_impl",
+      "importance": 3,
+      "systems": ["PostgreSQL", "MySQL", "Oracle Database", "SQL Server", "CouchDB"]
+    },
+    {
+      "id": "lost-update",
+      "name": "丢失更新",
+      "en": "Lost Update",
+      "aliases": [],
+      "def": "两个事务并发执行读取-修改-写入循环，后写事务没有包含先写事务的修改而直接将其抹掉。",
+      "detail": "读已提交防不住丢失更新，因为覆盖发生在前一个事务提交之后。常见解法包括数据库原子写操作、显式 SELECT FOR UPDATE 加锁、自动检测中止重试或 CAS 条件写入。",
+      "section": "sec_transactions_lost_update",
+      "importance": 3,
+      "systems": ["PostgreSQL", "Oracle Database", "SQL Server", "MongoDB", "Redis"]
+    },
+    {
+      "id": "compare-and-set",
+      "name": "比较并设置 CAS",
+      "en": "Compare-and-Set",
+      "aliases": ["条件写入", "CAS", "乐观锁定"],
+      "def": "只有当对象当前值或版本号自上次读取后未被并发改过时才允许写入的条件更新操作。",
+      "detail": "常见于无多对象事务的键值存储或基于版本号的乐观锁定。在 MVCC 数据库中用 UPDATE WHERE 旧值时需注意可见性例外规则，且多主或无主复制下因无唯一最新副本而失效。",
+      "section": "sec_transactions_compare_and_set",
+      "importance": 2,
+      "systems": ["Cassandra", "ScyllaDB", "Aerospike", "PostgreSQL"]
+    },
+    {
+      "id": "deadlock",
+      "name": "死锁",
+      "en": "Deadlock",
+      "aliases": [],
+      "def": "两个或多个事务各自持有对方所需对象的锁并互相等候释放，导致所有参与者无限卡住的状态。",
+      "detail": "无论应用显式使用 SELECT FOR UPDATE 还是数据库自动使用 2PL 加锁，只要多对象加锁顺序成环就会发生死锁。数据库会自动检测死锁环并中止其中一方，由应用层重试。",
+      "section": "implementation-of-two-phase-locking",
+      "importance": 2,
+      "systems": ["MySQL", "PostgreSQL", "SQL Server", "IBM Db2"]
+    },
+    {
+      "id": "write-skew",
+      "name": "写偏差",
+      "en": "Write Skew",
+      "aliases": [],
+      "def": "两个事务读了同一组前提对象后各自更新不同对象，合并结果打破了跨对象不变式。",
+      "detail": "好比两医生同时查到至少两人在班后各自请假退出。因为修改的是不同行，读已提交、快照隔离以及自动丢失更新检测都防不住写偏差，必须靠可串行化或显式锁定依赖行解决。",
+      "section": "sec_transactions_write_skew",
+      "importance": 3,
+      "systems": ["PostgreSQL", "MySQL", "Oracle Database", "SQL Server"]
+    },
+    {
+      "id": "phantom",
+      "name": "幻读",
+      "en": "Phantom",
+      "aliases": [],
+      "def": "一个事务的写入新增或修改了行，从而改变了另一个事务此前搜索查询匹配的结果集合。",
+      "detail": "当事务检查“不存在满足条件的行”后再插入新行（如会议室预订或用户名抢注），由于最初查询没有返回具体行，连 SELECT FOR UPDATE 也无锁可加，会引发最棘手的写偏差。",
+      "section": "sec_transactions_phantom",
+      "importance": 3,
+      "systems": ["PostgreSQL", "MySQL", "SQL Server"]
+    },
+    {
+      "id": "materializing-conflicts",
+      "name": "物化冲突",
+      "en": "Materializing Conflicts",
+      "aliases": [],
+      "def": "为解决幻读时“没有行可加锁”的问题，人为提前在数据库建出一批代表锁槽位的实体行。",
+      "detail": "例如预先生成未来半年的“房间 × 时段”行表并用 FOR UPDATE 锁定对应时段。这种方法会把并发控制逻辑硬塞进业务表结构，极难维护，通常远不如直接启用可串行化。",
+      "section": "materializing-conflicts",
+      "importance": 1,
+      "systems": []
+    },
+    {
+      "id": "serializability",
+      "name": "可串行化",
+      "en": "Serializability",
+      "aliases": ["可串行化隔离"],
+      "def": "最强的事务隔离级别：无论实际如何并行执行，最终效果与事务一个接一个串行运行完全相同。",
+      "detail": "可串行化能够根除所有竞态条件，包括脏读、脏写、读偏差、丢失更新、写偏差和幻读。现代数据库主要用实际串行执行、两阶段锁定（2PL）或可串行化快照隔离（SSI）实现它。",
+      "section": "sec_transactions_serializability",
+      "importance": 3,
+      "systems": ["PostgreSQL", "CockroachDB", "FoundationDB", "VoltDB", "MySQL", "SQL Server"]
+    },
+    {
+      "id": "actual-serial-execution",
+      "name": "实际串行执行",
+      "en": "Actual Serial Execution",
+      "aliases": ["单线程串行执行"],
+      "def": "彻底放弃多线程并发，在单个 CPU 核线程上按顺序一次只完整执行一个事务。",
+      "detail": "省掉了加锁和冲突检测开销，天然具备可串行化。前提是活跃数据集进内存、读写事务封装为不等待网络的存储过程并极短完成；如需多核扩展，则必须把数据按事务边界分片。",
+      "section": "sec_transactions_serial",
+      "importance": 2,
+      "systems": ["VoltDB", "H-Store", "Redis", "Datomic"]
+    },
+    {
+      "id": "stored-procedure",
+      "name": "存储过程",
+      "en": "Stored Procedure",
+      "aliases": [],
+      "def": "把整个多语句事务逻辑提前打包提交给数据库内核，由数据库在本地无网络往返地一次执行完。",
+      "detail": "单线程串行执行引擎无法容忍等待应用来回发 SQL 的交互式事务，因此依赖存储过程提速。现代内存系统常改用 Java、Lua、Clojure 等通用语言编写，VoltDB 还要求其确定性以做状态机复制。",
+      "section": "encapsulating-transactions-in-stored-procedures",
+      "importance": 2,
+      "systems": ["VoltDB", "Redis", "Datomic", "Oracle Database", "PostgreSQL"]
+    },
+    {
+      "id": "two-phase-locking",
+      "name": "两阶段锁 2PL",
+      "en": "Two-Phase Locking",
+      "aliases": ["2PL", "强严格两阶段锁定", "SS2PL"],
+      "def": "第一阶段在执行期间对读写分别加共享锁和独占锁，第二阶段在提交或中止时一次全部放锁的可串行化算法。",
+      "detail": "在 2PL 下写会阻塞读与写，读也会阻塞写，因此并发度骤降、尾延迟极不稳定且死锁频繁。它与解决跨节点原子提交的两阶段提交（2PC）名字相似但完全无关。",
+      "section": "sec_transactions_2pl",
+      "importance": 3,
+      "systems": ["MySQL", "SQL Server", "IBM Db2"]
+    },
+    {
+      "id": "predicate-lock",
+      "name": "谓词锁",
+      "en": "Predicate Lock",
+      "aliases": [],
+      "def": "挂在查询搜索条件（而非特定数据行）上的锁，能拦截未来才插进来的满足条件的新行。",
+      "detail": "从概念上补齐了 2PL 防止幻读和写偏差的最后一块拼图。但由于活跃锁一多时每次写入匹配谓词的计算成本过高，商用数据库很少直接完整实现它。",
+      "section": "predicate-locks",
+      "importance": 2,
+      "systems": []
+    },
+    {
+      "id": "index-range-lock",
+      "name": "索引范围锁",
+      "en": "Index-Range Lock",
+      "aliases": ["next-key locking"],
+      "def": "挂在索引项或索引键范围上的简化锁，用放宽覆盖范围的方式近似实现谓词锁。",
+      "detail": "例如锁定特定房间或整段重叠时间索引范围，任何并发写入只要触及该索引段就会被迫等待。它锁定范围可能大于严格所需，但极大降低了检查开销，若无索引则退化成表锁。",
+      "section": "sec_transactions_2pl_range",
+      "importance": 2,
+      "systems": ["MySQL", "SQL Server", "IBM Db2"]
+    },
+    {
+      "id": "serializable-snapshot-isolation",
+      "name": "可串行化快照隔离 SSI",
+      "en": "Serializable Snapshot Isolation",
+      "aliases": ["SSI"],
+      "def": "在快照隔离之上增加非阻塞的读写冲突跟踪，在事务提交时裁决并中止破坏可串行化的乐观算法。",
+      "detail": "2008 年提出，既延续了 MVCC 读不阻塞写、写不阻塞读和长只读查询无锁的优势，又不用受单核限制，只比快照隔离多出很少的冲突检测开销。",
+      "section": "sec_transactions_ssi",
+      "importance": 3,
+      "systems": ["PostgreSQL", "SQL Server (Hekaton)", "HyPer", "CockroachDB", "FoundationDB", "BadgerDB"]
+    },
+    {
+      "id": "pessimistic-concurrency-control",
+      "name": "悲观并发控制",
+      "en": "Pessimistic Concurrency Control",
+      "aliases": [],
+      "def": "假定冲突随时会发生，在操作数据前先加锁阻塞潜在冲突方直到安全后再放行的并发策略。",
+      "detail": "2PL 和实际串行执行都属于悲观控制。它的优点是在高争用下不用反复回滚重算，缺点是并发度低、容易连带阻塞无关查询并拉高尾延迟。",
+      "section": "pessimistic-versus-optimistic-concurrency-control",
+      "importance": 2,
+      "systems": ["MySQL", "SQL Server", "VoltDB"]
+    },
+    {
+      "id": "optimistic-concurrency-control",
+      "name": "乐观并发控制",
+      "en": "Optimistic Concurrency Control",
+      "aliases": [],
+      "def": "不阻塞可能冲突的事务，放行执行到提交时再统一验证隔离性，发现冲突就中止重试的策略。",
+      "detail": "SSI 属于乐观控制。在系统有吞吐余量且争用不激烈时性能远超悲观锁；但一旦热点争用严重，高比例的中止重试会进一步压垮系统。",
+      "section": "pessimistic-versus-optimistic-concurrency-control",
+      "importance": 2,
+      "systems": ["PostgreSQL", "CockroachDB", "FoundationDB"]
+    },
+    {
+      "id": "distributed-transaction",
+      "name": "分布式事务",
+      "en": "Distributed Transaction",
+      "aliases": [],
+      "def": "跨越多个数据库分片节点或多种不同存储系统的多对象事务。",
+      "detail": "分为所有分片运行同款软件的数据库内部事务，以及跨越不同厂商数据库或消息代理的异构事务。前者可用定制协议与共识稳定运行，后者在工程上往往面临严重的性能和运维困境。",
+      "section": "sec_transactions_distributed",
+      "importance": 3,
+      "systems": ["CockroachDB", "TiDB", "Spanner", "FoundationDB", "YugabyteDB"]
+    },
+    {
+      "id": "atomic-commitment",
+      "name": "原子提交",
+      "en": "Atomic Commitment",
+      "aliases": [],
+      "def": "确保参与一次分布式事务的所有节点达成一致结局：要么全部提交，要么全部中止。",
+      "detail": "单节点靠 WAL 上写完数据再写入提交记录的顺序即可实现。跨节点场景由于部分节点提交后新数据立刻可见、无法反悔撤销，必须借助两阶段提交或共识协议解决原子提交问题。",
+      "section": "sec_transactions_distributed",
+      "importance": 3,
+      "systems": ["Spanner", "CockroachDB", "TiDB", "FoundationDB"]
+    },
+    {
+      "id": "two-phase-commit",
+      "name": "两阶段提交 2PC",
+      "en": "Two-Phase Commit",
+      "aliases": ["2PC"],
+      "def": "通过协调者先收集全员准备投票并落盘决断、再统一发提交或中止指令的分布式原子提交协议。",
+      "detail": "2PC 依赖参与者投“是”与协调者决断落盘两个不归点保证原子性。缺点是协调者在参与者投“是”后崩溃会让参与者长期持锁存疑，因此它属于阻塞式协议。",
+      "section": "sec_transactions_2pc",
+      "importance": 3,
+      "systems": ["Spanner", "CockroachDB", "TiDB", "PostgreSQL", "MySQL", "MSDTC"]
+    },
+    {
+      "id": "three-phase-commit",
+      "name": "三阶段提交 3PC",
+      "en": "Three-Phase Commit",
+      "aliases": ["3PC"],
+      "def": "曾被提出用来消除 2PC 阻塞问题的非阻塞原子提交协议，但依赖现实网络并不成立的有界延迟假设。",
+      "detail": "3PC 假设网络延迟和节点响应时间有严格上限。在存在无界延迟和进程暂停的真实异步网络里，超时误判会破坏原子性，因此现实系统改用容错共识取代单节点协调者。",
+      "section": "three-phase-commit",
+      "importance": 1,
+      "systems": []
+    },
+    {
+      "id": "xa-transactions",
+      "name": "XA 事务",
+      "en": "X/Open XA Transactions",
+      "aliases": ["XA", "JTA"],
+      "def": "1991 年发布的 C API 标准，用于在多种异构数据库与消息代理之间协调执行两阶段提交。",
+      "detail": "典型实现把协调者做成应用进程内库并将日志放在应用服务器本地盘。这既使应用服务器成为单点持久状态，又让应用代码卡在协调者与数据库之间无法直连，还丧失了跨系统死锁检测和 SSI 能力。",
+      "section": "xa-transactions",
+      "importance": 2,
+      "systems": ["Oracle Database", "PostgreSQL", "MySQL", "IBM Db2", "ActiveMQ", "IBM MQ"]
+    },
+    {
+      "id": "exactly-once",
+      "name": "恰好一次语义",
+      "en": "Exactly-Once Semantics",
+      "aliases": ["恰好一次处理"],
+      "def": "即便中间发生崩溃或多次重试，每条消息或操作的最终业务效果也严格等效于只执行了一遍。",
+      "detail": "异构 2PC 曾试图通过原子绑定消息确认与数据库写入来做到这一点，但受限于全部参与方都得支持 2PC；更轻量的替代方案是用唯一性约束配合幂等处理只靠本地事务实现。",
+      "section": "sec_transactions_exactly_once",
+      "importance": 2,
+      "systems": ["Kafka Streams", "ActiveMQ", "IBM MQ"]
+    },
+    {
+      "id": "idempotence",
+      "name": "幂等性",
+      "en": "Idempotence",
+      "aliases": [],
+      "def": "同一个操作执行一次还是重放执行多次，系统最终状态和业务效果完全一致的性质。",
+      "detail": "在业务库建一张带唯一性约束的已处理消息 ID 表，将插入消息 ID 与业务写入放进同一个本地事务，即可让消息消费天然幂等，无需脆性的跨异构 XA 事务就能实现恰好一次语义。",
+      "section": "exactly-once-message-processing-revisited",
+      "importance": 3,
+      "systems": ["Kafka Streams", "PostgreSQL", "MySQL"]
+    }
+  ],
+  "relations": [
+    { "from": "acid", "to": "transaction", "type": "part-of", "label": "概括事务的四项安全保证" },
+    { "from": "atomicity", "to": "acid", "type": "part-of", "label": "对应 A：失败中止并撤销全部写入" },
+    { "from": "consistency-acid", "to": "acid", "type": "part-of", "label": "对应 C：维护应用定义的不变式" },
+    { "from": "isolation", "to": "acid", "type": "part-of", "label": "对应 I：隔离并发事务避免竞态" },
+    { "from": "durability", "to": "acid", "type": "part-of", "label": "对应 D：提交后写入不因崩溃丢失" },
+    { "from": "base", "to": "acid", "type": "contrasts", "label": "非 ACID 系统的模糊统称" },
+    { "from": "transaction", "to": "partial-failure", "type": "solves", "label": "把部分失效收束为安全可重试的中止" },
+    { "from": "durability", "to": "write-ahead-log", "type": "uses", "label": "单节点靠预写日志和 fsync 保持久" },
+    { "from": "durability", "to": "replication", "type": "uses", "label": "复制库靠多副本同步增强持久" },
+    { "from": "read-committed", "to": "isolation", "type": "is-a", "label": "最基本的弱隔离级别" },
+    { "from": "read-committed", "to": "dirty-read", "type": "solves", "label": "读操作只返回已提交数据" },
+    { "from": "read-committed", "to": "dirty-write", "type": "solves", "label": "写锁推迟覆写未提交数据" },
+    { "from": "snapshot-isolation", "to": "isolation", "type": "is-a", "label": "基于一致快照的中等强度隔离" },
+    { "from": "snapshot-isolation", "to": "read-skew", "type": "solves", "label": "冻结开始时刻视图消除读偏差" },
+    { "from": "snapshot-isolation", "to": "mvcc", "type": "uses", "label": "通常由多版本并发控制实现" },
+    { "from": "repeatable-read", "to": "snapshot-isolation", "type": "related", "label": "PostgreSQL 用它指代快照隔离但各库含义混乱" },
+    { "from": "lost-update", "to": "read-committed", "type": "causes", "label": "在读已提交下仍因读改写循环并发而发生" },
+    { "from": "compare-and-set", "to": "lost-update", "type": "solves", "label": "条件写入防单对象丢失更新" },
+    { "from": "lost-update", "to": "crdt", "type": "solves", "label": "多副本下可交换合并防止丢失更新" },
+    { "from": "last-write-wins", "to": "lost-update", "type": "causes", "label": "盲目丢弃并发写入易丢失更新" },
+    { "from": "write-skew", "to": "lost-update", "type": "related", "label": "可视为丢失更新向跨多对象的推广" },
+    { "from": "phantom", "to": "write-skew", "type": "causes", "label": "写入新增匹配行常引发无行可锁的写偏差" },
+    { "from": "materializing-conflicts", "to": "phantom", "type": "solves", "label": "预先造出锁行以把幻读转为行锁冲突" },
+    { "from": "serializability", "to": "isolation", "type": "is-a", "label": "保证等价于逐个串行执行的最强隔离" },
+    { "from": "serializability", "to": "write-skew", "type": "solves", "label": "只有可串行化能自动防住所有写偏差" },
+    { "from": "serializability", "to": "phantom", "type": "solves", "label": "防止并发写入改变搜索查询前提" },
+    { "from": "actual-serial-execution", "to": "serializability", "type": "implements", "label": "以单线程无并发顺序执行实现" },
+    { "from": "actual-serial-execution", "to": "stored-procedure", "type": "uses", "label": "封装整段事务避免等待网络往返" },
+    { "from": "actual-serial-execution", "to": "sharding", "type": "uses", "label": "单分片每核一线程可线性扩展吞吐" },
+    { "from": "two-phase-locking", "to": "serializability", "type": "implements", "label": "读写互斥加锁实现可串行化" },
+    { "from": "two-phase-locking", "to": "pessimistic-concurrency-control", "type": "is-a", "label": "典型悲观并发控制机制" },
+    { "from": "two-phase-locking", "to": "deadlock", "type": "causes", "label": "大量持锁等待极易形成死锁环" },
+    { "from": "predicate-lock", "to": "phantom", "type": "solves", "label": "对搜索条件加锁拦截未来新行" },
+    { "from": "index-range-lock", "to": "predicate-lock", "type": "implements", "label": "放宽范围挂在索引上近似替代谓词锁" },
+    { "from": "index-range-lock", "to": "two-phase-locking", "type": "part-of", "label": "工业级 2PL 用来防止幻读的核心手段" },
+    { "from": "serializable-snapshot-isolation", "to": "serializability", "type": "implements", "label": "非阻塞检测过时前提实现可串行化" },
+    { "from": "serializable-snapshot-isolation", "to": "snapshot-isolation", "type": "uses", "label": "所有读依然来自 MVCC 一致快照" },
+    { "from": "serializable-snapshot-isolation", "to": "optimistic-concurrency-control", "type": "is-a", "label": "提交时才检查并中止冲突的乐观机制" },
+    { "from": "optimistic-concurrency-control", "to": "pessimistic-concurrency-control", "type": "contrasts", "label": "先跑后验 vs 遇险即等" },
+    { "from": "distributed-transaction", "to": "atomic-commitment", "type": "uses", "label": "多节点必须同时提交或同时中止" },
+    { "from": "distributed-transaction", "to": "global-secondary-index", "type": "enables", "label": "跨节点维护主数据与全局索引一致" },
+    { "from": "two-phase-commit", "to": "atomic-commitment", "type": "implements", "label": "经典的阻塞式跨节点原子提交协议" },
+    { "from": "two-phase-commit", "to": "two-phase-locking", "type": "contrasts", "label": "2PC 管原子提交，2PL 管并发隔离，两者无关" },
+    { "from": "three-phase-commit", "to": "two-phase-commit", "type": "contrasts", "label": "试图消除阻塞但依赖现实不成立的有界延迟" },
+    { "from": "unbounded-delay", "to": "three-phase-commit", "type": "causes", "label": "现实异步网络会击穿 3PC 的超时安全假设" },
+    { "from": "process-pause", "to": "three-phase-commit", "type": "causes", "label": "进程长时间停顿令 3PC 误判节点崩溃" },
+    { "from": "xa-transactions", "to": "two-phase-commit", "type": "implements", "label": "面向异构数据库与消息队列的 2PC 接口标准" },
+    { "from": "xa-transactions", "to": "durable-execution", "type": "related", "label": "唯有将应用改造成可恢复执行才能补齐应用单点" },
+    { "from": "consensus", "to": "atomic-commitment", "type": "enables", "label": "数据库内部用共识复制协调者自动切换" },
+    { "from": "exactly-once", "to": "two-phase-commit", "type": "uses", "label": "异构方案用 2PC 原子提交消息确认与写库" },
+    { "from": "idempotence", "to": "exactly-once", "type": "enables", "label": "记录已处理消息 ID 配合本地事务即可实现" },
+    { "from": "uniqueness-constraint", "to": "idempotence", "type": "enables", "label": "消息 ID 唯一约束拦住并发重复消费" }
+  ],
+  "comparisons": [
+    {
+      "title": "四大隔离级别与并发异常对照",
+      "section": "summary",
+      "headers": ["隔离级别", "脏读", "读偏差", "幻读", "丢失更新", "写偏差"],
+      "rows": [
+        ["读未提交", "可能发生", "可能发生", "可能发生", "可能发生", "可能发生"],
+        ["读已提交", "防止", "可能发生", "可能发生", "可能发生", "可能发生"],
+        ["快照隔离 / PostgreSQL 可重复读", "防止", "防止", "只读防止", "视具体实现而定", "可能发生"],
+        ["可串行化", "防止", "防止", "防止", "防止", "防止"]
+      ],
+      "note": "MySQL InnoDB 的可重复读不自动检测丢失更新，Oracle 的“可串行化”实际对应快照隔离。"
+    },
+    {
+      "title": "可串行化的三种实现路线对比",
+      "section": "sec_transactions_ssi",
+      "headers": ["维度", "实际串行执行", "两阶段锁定（2PL）", "可串行化快照隔离（SSI）"],
+      "rows": [
+        ["并发策略", "单线程顺序执行，彻底无并发", "悲观：读写互相阻塞，靠共享/独占锁", "乐观：读写不阻塞，提交时验前提"],
+        ["读与写互不阻塞", "否（串行排队）", "否（写阻塞读、读阻塞写）", "是（延续 MVCC 快照读优势）"],
+        ["防幻读手段", "无并发天然免疫", "索引范围锁（近似谓词锁）", "MVCC 陈旧读检测 + 索引非阻塞读取标记"],
+        ["性能与伸缩短板", "受单核限制；跨分片协调极慢", "尾延迟波动大，长读扫全表会堵死写入", "长周期高争用读写事务容易中止重试"],
+        ["典型系统", "VoltDB/H-Store、Redis、Datomic", "MySQL InnoDB、SQL Server、IBM Db2", "PostgreSQL、CockroachDB、FoundationDB"]
+      ],
+      "note": "实际串行执行适合能装进内存且可按单分片切分的短事务；通用负载下 SSI 通常是比 2PL 更优的选择。"
+    },
+    {
+      "title": "防止丢失更新的五种方案",
+      "section": "sec_transactions_lost_update",
+      "headers": ["方案", "原理", "适用范围与局限"],
+      "rows": [
+        ["原子写操作", "如 UPDATE v=v+1，内部排他锁或单线程执行", "首选方案，但复杂业务判断难以写成单条原子语句"],
+        ["显式锁定（FOR UPDATE）", "先加行锁再执行读-改-写", "灵活但容易在某处代码漏加锁，且多锁有死锁风险"],
+        ["自动检测丢失更新", "配合快照隔离并行跑，检测到冲突就中止重试", "应用零改动，PostgreSQL/Oracle/SQL Server 支持，MySQL 不支持"],
+        ["条件写入（CAS）", "WHERE 携带旧值或版本号，变了则更新 0 行", "适合无事务库；MVCC 下依赖 WHERE 可见性例外，多主复制失效"],
+        ["多副本可交换合并", "保留冲突兄弟值，由应用或 CRDT 事后合并", "仅适合加计数、加集合等可交换操作，LWW 默认做法会丢更新"]
+      ],
+      "note": "使用 ORM 框架时要特别留意是否无意间把原子递增写成了拉回内存再保存的读-改-写循环。"
+    },
+    {
+      "title": "数据库内部事务 vs 异构 XA 事务",
+      "section": "sec_transactions_internal",
+      "headers": ["维度", "数据库内部分布式事务", "跨异构系统的 XA 事务"],
+      "rows": [
+        ["参与方", "同一数据库软件的多个分片", "不同厂商数据库或数据库加消息代理"],
+        ["协议优化空间", "高：可定制私有协议，避开最低公分母", "低：受限于 1991 年 XA 标准，仅保留最低交集"],
+        ["协调者与通信", "协调者通常用共识复制，直连分片节点", "协调者常嵌在应用进程，必须经应用驱动传话"],
+        ["故障与存疑锁", "共识自动故障切换，很少长时间人工介入", "应用挂机或日志丢失会让存疑锁永久卡死，需手工或启发式介入"],
+        ["并发控制联动", "支持跨分片死锁检测、一致快照甚至 SSI", "无法跨系统做死锁检测，也无法协同支持 SSI"]
+      ],
+      "note": "同构系统（如 Spanner、CockroachDB、TiDB）运行稳健；跨消息代理和数据库通常改用幂等性配合本地事务。"
+    }
+  ],
+  "pitfalls": [
+    {
+      "myth": "数据库宣称符合 ACID，就代表“一致性”由数据库自动保证。",
+      "truth": "ACID 的 C 指业务定义的不变式（如借贷平衡）。数据库只能强制外键、唯一性等简单约束，复杂跨对象不变式仍需应用把事务写对。",
+      "section": "sec_transactions_acid_consistency"
+    },
+    {
+      "myth": "只要把隔离级别设为“可重复读”或“可串行化”，就不会出并发异常。",
+      "truth": "SQL 标准命名混乱：PostgreSQL 的“可重复读”和 Oracle 的“可串行化”底层其实都是快照隔离，防不住写偏差；MySQL InnoDB 的“可重复读”甚至不自动检测丢失更新。",
+      "section": "snapshot-isolation-repeatable-read-and-naming-confusion"
+    },
+    {
+      "myth": "用 `SELECT ... FOR UPDATE` 就能防住所有写偏差和幻读。",
+      "truth": "当业务检查的是“某条件下不存在任何行”（如某会议室某个时段没预订）时，查询返回 0 行，FOR UPDATE 根本找不到可锁的行，必须靠可串行化或物化冲突。",
+      "section": "sec_transactions_phantom"
+    },
+    {
+      "myth": "两阶段锁定（2PL）和两阶段提交（2PC）是同一个东西或紧密配合。",
+      "truth": "两者毫不相干只是缩写相似。2PL 用共享/独占锁实现单机或分片内的可串行化隔离；2PC 用准备与提交两阶段协议实现跨节点原子提交。",
+      "section": "sec_transactions_2pl"
+    },
+    {
+      "myth": "2PC 里如果参与者长时间等不到协调者的通知，超时后直接自动回滚就安全了。",
+      "truth": "参与者一旦在 prepare 阶段投了“是”，就放弃了单方面中止权；协调者可能已经把 commit 发给了另一台参与者，此时擅自超时回滚会撕裂数据原子性。",
+      "section": "coordinator-failure"
+    },
+    {
+      "myth": "三阶段提交（3PC）解决了 2PC 的阻塞问题，工程上可以直接替换 2PC。",
+      "truth": "3PC 的非阻塞安全前提是网络延迟和节点响应时间都有严格上界。面对真实系统的无界延迟和进程暂停，超时误判会直接破坏原子性，实践中改用共识协议。",
+      "section": "three-phase-commit"
+    },
+    {
+      "myth": "XA 的“启发式决策（heuristic decision）”是处理存疑事务的标准容灾手段。",
+      "truth": "允许参与者在没有协调者指令时单方面提交或中止，本质上违背了 2PC 的承诺体系，很可能会破坏原子性，只能当极端灾难下的紧急出口。",
+      "section": "recovering-from-coordinator-failure"
+    }
+  ],
+  "quiz": [
+    {
+      "q": "一个事务更新多行数据时，执行到一半突然遇到磁盘写满而报错中止。保障先前已修改的几行一并回滚的是 ACID 中的哪一项？",
+      "options": [
+        "原子性（Atomicity）",
+        "一致性（Consistency）",
+        "隔离性（Isolation）",
+        "持久性（Durability）"
+      ],
+      "answer": 0,
+      "explain": "ACID 的原子性与并发无关，专门处理执行中途失败的场景：事务中止后丢弃并回滚其所有写入，又可称为“可中止性”。一致性是应用不变式，隔离性处理并发干扰，持久性保证已提交数据不丢。",
+      "section": "sec_transactions_acid_atomicity"
+    },
+    {
+      "q": "在读已提交（Read Committed）隔离级别下，用户 A 给朋友转账 100 元（从账户 1 扣 100 并向账户 2 加 100）。用户 A 在转账执行中途同时查询两个账户余额并相加，可能看到什么结果？",
+      "options": [
+        "只能看到 1000 元，因为读已提交不会读到任何中间状态",
+        "可能看到账户 1 尚未提交的未完成中间修改",
+        "必须等待转账事务释放全库读锁后才能查到结果",
+        "可能看到 900 元，因为一个账户已提交扣款而另一个尚未提交转入"
+      ],
+      "answer": 3,
+      "explain": "读已提交虽防止了脏读，但两个独立查询读到的是不同时间点已提交的值（账户 1 尚未收到或已扣款），从而出现总余额少 100 元的“读偏差”。要避免这种跨对象时序异常需要快照隔离。",
+      "section": "sec_transactions_snapshot_isolation"
+    },
+    {
+      "q": "为什么多数主流数据库不采用“加读锁”来实现读已提交的防脏读，而是同时保留旧的已提交值与未提交的新值？",
+      "options": [
+        "加读锁无法防止脏写",
+        "加读锁必须配合两阶段提交协议才能生效",
+        "加读锁会让长期运行的写事务阻塞大量只读请求，拖慢尾延迟并扩散锁等待",
+        "保留新旧两个版本就能一并消除写偏差和幻读"
+      ],
+      "answer": 2,
+      "explain": "写事务持锁期间如果堵住所有读请求，一旦某处写事务变慢就会引发大片只读请求超时。保留旧版本给并发读读取（类似轻量 MVCC）可以让读不被长写事务卡死；写偏差仍防不住。",
+      "section": "sec_transactions_read_committed_impl"
+    },
+    {
+      "q": "某团队把 PostgreSQL 隔离级别设为 REPEATABLE READ，开发了一段“先查当前值班医生人数 >= 2，再将自己设为不值班”的代码。线上并发测试发现最后值班人数变成了 0。原因是什么？",
+      "options": [
+        "PostgreSQL 的 REPEATABLE READ 底层是读已提交，允许脏读",
+        "PostgreSQL 的 REPEATABLE READ 实质是快照隔离，防不住更新不同对象的写偏差",
+        "两名医生更新了同一行记录，触发了丢失更新",
+        "PostgreSQL 没有实现行级写锁"
+      ],
+      "answer": 1,
+      "explain": "PostgreSQL 用 REPEATABLE READ 命名其快照隔离实现。虽然它能自动检测同对象的丢失更新，但两位医生各自修改自己的行（不同对象），属于跨对象写偏差，快照隔离无法阻止。",
+      "section": "sec_transactions_write_skew"
+    },
+    {
+      "q": "会议室预订系统在事务中先执行 `SELECT COUNT(*) FROM bookings WHERE ...` 检查时段空闲，返回 0 后再 `INSERT` 预订。如果在快照隔离下改成 `SELECT ... FOR UPDATE`，能防住并发重复预订吗？",
+      "options": [
+        "可以，FOR UPDATE 会锁住未来可能插入的新行",
+        "可以，因为 PostgreSQL 和 MySQL 会自动升级为索引范围锁",
+        "不能，因为原查询返回 0 行，没有任何实体行可供 FOR UPDATE 加锁",
+        "不能，但加上全局唯一性约束只靠单列 room_id 就能解决"
+      ],
+      "answer": 2,
+      "explain": "这就是幻读导致的写偏差：初始查询检查的是“不存在重叠记录”，结果集为空，FOR UPDATE 无行可锁。解决需要启用可串行化（如 2PL 的索引范围锁或 SSI）或笨重的物化冲突。",
+      "section": "sec_transactions_phantom"
+    },
+    {
+      "q": "关于 VoltDB 等“实际串行执行”数据库，下面哪项做法是为了避免单线程被 I/O 和网络拖垮？",
+      "options": [
+        "允许应用分多次网络往返发送交互式 SQL 语句",
+        "对每个查询条件动态创建谓词锁",
+        "在应用进程里内嵌 XA 事务协调者",
+        "把活跃数据集放进内存，并要求应用把多语句事务封装成存储过程"
+      ],
+      "answer": 3,
+      "explain": "如果单线程串行执行期间还要等应用通过网络一条条发 SQL 或等待人工输入，CPU 会大量空等导致吞吐崩塌。因此它必须把活跃数据放内存且把整段事务打包成存储过程在库内一次跑完。",
+      "section": "encapsulating-transactions-in-stored-procedures"
+    },
+    {
+      "q": "在两阶段锁定（2PL）数据库里，为什么一个正在执行全表备份或大扫描的分析事务会严重冲击线上 OLTP 业务？",
+      "options": [
+        "全表扫描需要获取整张表的共享锁，扫描期间会阻塞所有想写这张表的事务",
+        "全表扫描会触发 2PC 协调者崩溃并留下存疑锁",
+        "2PL 不支持共享锁，连其他只读查询也会全部阻塞",
+        "2PL 会把大扫描自动转成跨分片存储过程"
+      ],
+      "answer": 0,
+      "explain": "2PL 奉行“读阻塞写、写阻塞读”。扫描整表时需先等正在写的事务结束，接着持有整表共享锁直到扫描完成，期间所有写入请求全部被迫挂起，造成系统高百分位尾延迟急剧恶化。",
+      "section": "performance-of-two-phase-locking"
+    },
+    {
+      "q": "2PL 理论用谓词锁防幻读，商用数据库却改用索引范围锁（index-range lock）。这样近似简化为什么依然安全？",
+      "options": [
+        "索引范围锁只锁已经存在的行，不锁新插入的行，从而避免阻塞",
+        "把条件放宽到更大的索引值域后，任何符合原谓词的写入也必定落入该范围并触发锁冲突",
+        "索引范围锁在没有索引时会直接放弃加锁，把性能开销降为零",
+        "索引范围锁只在事务提交后才加锁"
+      ],
+      "answer": 1,
+      "explain": "放宽锁范围只会比严格所需多锁一点（假阳性等待），绝不会漏掉原本该拦截的冲突写入，因此安全性等价；同时检查开销大幅低于扫描全系统谓词锁。若表上无合适索引则会退化成全表共享锁。",
+      "section": "sec_transactions_2pl_range"
+    },
+    {
+      "q": "在可串行化快照隔离（SSI）中，事务 43 从 MVCC 快照读数据时跳过了事务 42 尚未提交的写入。数据库为什么不在读取那一刻立刻中止事务 43，而是等到它提交时再检查？",
+      "options": [
+        "因为读取瞬间数据库还没有生成事务 43 的 txid",
+        "因为 SSI 无法在读取阶段察觉到有未提交版本被跳过",
+        "因为如果立刻中止，就破坏了“只读长事务不需要中止”的优势，且事务 42 本身也有可能最终中止",
+        "因为等待提交可以把 2PL 的阻塞转化为乐观锁"
+      ],
+      "answer": 2,
+      "explain": "读的那一刻数据库不知道事务 43 后续会不会写入（纯只读事务安全无写偏差），而且跳过那个写事务 42 也可能最终回滚或晚于 43 提交。把中止裁决推迟到提交时，才保住了快照隔离的长只读无锁优点。",
+      "section": "detecting-stale-mvcc-reads"
+    },
+    {
+      "q": "在 SSI“先读后写”冲突检测中（图 8-11），事务 42 和 43 都读过同一索引项并各自改写彼此读取范围。为什么只有后提交的事务 43 被中止，先提交的事务 42 能成功？",
+      "options": [
+        "因为 SSI 按事务 ID 大小决定永远保留小号事务",
+        "因为事务 42 使用了存储过程而事务 43 是交互式事务",
+        "因为先提交的事务自动把隔离级别降级成了读已提交",
+        "因为索引范围标记不阻塞写；事务 42 提交时事务 43 尚未提交生效，而 43 提交时 42 的冲突写已提交"
+      ],
+      "answer": 3,
+      "explain": "SSI 的读标记是非阻塞的警戒线：两方互发过期警告后并不立刻杀掉谁。谁先提交时对方的冲突写还没落定提交，先提交者就成立；轮到后者提交时，前者破坏其前提的写入已经正式生效，后者必须中止。",
+      "section": "sec_detecting_writes_affect_reads"
+    },
+    {
+      "q": "某在线交易系统并发写入极高，热点集中在少数几条账户记录上，且系统吞吐接近满载。相比 2PL，此时切换到乐观并发控制（如 SSI）最可能出现什么结果？",
+      "options": [
+        "性能可能变得更差，因为高争用导致大量事务提交时中止，重试负载雪上加霜",
+        "吞吐大幅上升，因为乐观控制永远不会浪费计算资源",
+        "写偏差数量会增加，因为 SSI 在高争用下会退化成快照隔离",
+        "死锁数量大幅飙升"
+      ],
+      "answer": 0,
+      "explain": "乐观并发控制的弱点就是高争用：许多事务跑完业务工作后在提交时因冲突被迫中止并重试，既浪费已做功又给濒临满载的系统继续添堵。只有在低争用且系统有余量时乐观控制才明显胜出。",
+      "section": "pessimistic-versus-optimistic-concurrency-control"
+    },
+    {
+      "q": "在两阶段提交（2PC）中，协调者发完 prepare 并收到全部参与者的“是”投票后，紧接着向参与者 2 发完 commit 就突然宕机了，参与者 1 一直没收到最终指令。参与者 1 为什么绝对不能在超时后自行决定中止？",
+      "options": [
+        "因为参与者 1 一旦回滚就会触发 3PC 协议",
+        "因为参与者 2 可能已经提交并对外暴露数据，而参与者 1 投“是”时已承诺任何情况下都能提交，必须等协调者恢复通知",
+        "因为参与者 1 此时还没把自己的数据写入磁盘",
+        "因为超时只对只读参与者有效"
+      ],
+      "answer": 1,
+      "explain": "投“是”是第一个不归点：参与者承诺刷盘且随时能提交，放弃了单方面中止权；参与者 2 收到 commit 后已提交，如果参与者 1 超时自行中止，跨节点原子性就被彻底撕裂，只能等协调者恢复读日志裁决。",
+      "section": "coordinator-failure"
+    },
+    {
+      "q": "关于跨异构系统的 XA 事务，为什么即使把协调者高可用复制了，系统依然难以摆脱单点故障？",
+      "options": [
+        "因为 XA 是网络协议，不支持任何形式的磁盘日志",
+        "因为 XA 只支持两个参与者，超过两个节点就无法工作",
+        "因为 XA 强制所有参与者使用可串行化快照隔离（SSI）",
+        "因为 XA 规定协调者与参与者不能直连，所有指令必须经过发起事务的应用代码与客户端驱动，应用代码自身成了单点"
+      ],
+      "answer": 3,
+      "explain": "XA 只是客户端库调用的 C API，协调者与数据库、消息代理之间没有直接通信通道。一旦应用进程崩溃，哪怕协调者日志在其他机器上有备份，数据库也找不到那段应用驱动来推动完成存疑事务。",
+      "section": "problems-with-xa-transactions"
+    },
+    {
+      "q": "不借助跨系统的 XA 两阶段提交，如何用单库本地事务实现“从消息队列消费一条消息并更新业务库”的恰好一次语义？",
+      "options": [
+        "先向消息代理确认消费，再另起数据库事务写业务表",
+        "把消息写进无主复制数据库，并用 LWW 解决重复投递冲突",
+        "在同一个数据库本地事务里插入带唯一性约束的已处理消息 ID 并完成业务写入，提交后再向代理确认消息",
+        "依靠数据库默认开启三阶段提交（3PC）自动去重"
+      ],
+      "answer": 2,
+      "explain": "将“记录消息 ID”与“业务写入”放进同一个本地事务，并利用唯一性约束挡住并发重投，使消费逻辑成为幂等操作。提交前挂会重投，提交后未 ack 挂重投时查到 ID 会跳过业务写直接 ack，无需跨系统 2PC。",
+      "section": "exactly-once-message-processing-revisited"
+    }
+  ],
+  "flashcards": [
+    {
+      "front": "ACID 中的原子性（Atomicity）和多线程里的“原子操作”有什么区别？",
+      "back": "多线程原子指并发下看不到中间态；ACID 原子性指事务出错中止时能回滚并丢弃之前完成的全部写入（可中止性），与并发无关。",
+      "section": "sec_transactions_acid_atomicity"
+    },
+    {
+      "front": "为什么说 ACID 中的 C（一致性）主要是应用责任而不是数据库属性？",
+      "back": "数据库只能用外键、唯一性等约束表达简单规则；应用定义的不变式（如借贷平衡）若未在模式里声明，数据库无法阻止应用写入违规数据。",
+      "section": "sec_transactions_acid_consistency"
+    },
+    {
+      "front": "“一致性（Consistency）”在本书中至少有哪五种不同含义？",
+      "back": "副本最终一致性、一致快照、一致性哈希、CAP 中的线性一致性，以及 ACID 中应用定义的不变式。",
+      "section": "sec_transactions_acid_consistency"
+    },
+    {
+      "front": "读已提交（Read Committed）提供哪两项核心保证？一般如何实现？",
+      "back": "无脏读和无脏写。常用行级写锁防脏写；主流数据库保留旧已提交值和未提交新值两个版本，读请求返回旧值以防脏读（少数如 Db2 用读锁）。",
+      "section": "sec_transactions_read_committed_impl"
+    },
+    {
+      "front": "什么是读偏差（Read Skew）？哪个隔离级别能解决它？",
+      "back": "同一事务先后读取不同对象时跨过了并发修改（如转账中途查两账户总余额变少），属于不可重复读。用快照隔离冻结一致快照即可消除。",
+      "section": "sec_transactions_snapshot_isolation"
+    },
+    {
+      "front": "MVCC 实现快照隔离的两个基本原则和每行标记字段是什么？",
+      "back": "原则是读不阻塞写、写不阻塞读。PostgreSQL 中每行带 inserted_by 和 deleted_by 事务 ID，更新等同于标记旧行删除并插入新行。",
+      "section": "sec_transactions_snapshot_impl"
+    },
+    {
+      "front": "“可重复读（Repeatable Read）”在 PostgreSQL、MySQL InnoDB 和 IBM Db2 中各指什么？",
+      "back": "PostgreSQL 指快照隔离；MySQL InnoDB 指一致性弱于快照隔离的 MVCC（不检测丢失更新）；IBM Db2 用它指代可串行化。",
+      "section": "snapshot-isolation-repeatable-read-and-naming-confusion"
+    },
+    {
+      "front": "什么是丢失更新（Lost Update）？列出三种主流防范方法。",
+      "back": "并发执行读-改-写循环导致后写抹掉前写修改。常用原子写操作（如 SET v=v+1）、显式 SELECT FOR UPDATE 加锁、快照隔离自动检测或 CAS 条件写入防范。",
+      "section": "sec_transactions_lost_update"
+    },
+    {
+      "front": "为什么在多主或无主复制下，加锁和条件写入（CAS）防不住丢失更新？",
+      "back": "锁和 CAS 都假设存在唯一的最新数据副本；多主与无主允许并发写入先在各自节点落盘再异步复制，无法保证唯一最新副本，需改用可交换操作或 CRDT 合并。",
+      "section": "conflict-resolution-and-replication"
+    },
+    {
+      "front": "写偏差（Write Skew）与丢失更新的核心区别是什么？",
+      "back": "丢失更新是两事务修改同一个对象；写偏差是两事务读同一组前提后各自修改不同对象，合并打破跨对象不变式（如最后两位医生同时退出值班）。",
+      "section": "characterizing-write-skew"
+    },
+    {
+      "front": "为什么会议室预订里的“幻读（Phantom）”让 `SELECT FOR UPDATE` 失效？",
+      "back": "事务先查“某房间某时段不存在预订”，查询返回 0 行，没有任何实体行可供 FOR UPDATE 加锁，两个事务依然会并发插出冲突预订。",
+      "section": "sec_transactions_phantom"
+    },
+    {
+      "front": "什么是物化冲突（Materializing Conflicts）？为什么不优先推荐？",
+      "back": "人为预先创建代表锁槽位的实体表（如房间×时段组合行）并加行锁，把幻读转化成行锁冲突。但设计困难易错且污染数据模型，仅作无可用可串行化时的最后手段。",
+      "section": "materializing-conflicts"
+    },
+    {
+      "front": "单线程“实际串行执行”数据库能跑到高吞吐，靠哪几个前提条件？",
+      "back": "活跃数据集能装进内存、事务短小且封装为无网络等待的存储过程、写入吞吐低于单核上限或可按单分片切分（跨分片极慢）。",
+      "section": "summary-of-serial-execution"
+    },
+    {
+      "front": "VoltDB 为什么要求存储过程必须是“确定性的（deterministic）”？",
+      "back": "它不复制写入结果，而是在每个副本上重放同一个存储过程（状态机复制），因此必须保证各副本执行产生完全一致的结果。",
+      "section": "sec_transactions_stored_proc_tradeoffs"
+    },
+    {
+      "front": "两阶段锁定（2PL）里的“两阶段”分别指什么？它与快照隔离有何核心差异？",
+      "back": "第一阶段执行期按需加共享/独占锁，第二阶段事务结束时一次释放所有锁。核心差异是 2PL 写阻塞读也读阻塞写，而快照隔离读写互不阻塞。",
+      "section": "implementation-of-two-phase-locking"
+    },
+    {
+      "front": "什么是谓词锁与索引范围锁（next-key locking）？",
+      "back": "谓词锁按查询条件锁定匹配及未来可能插入的行，但检查太慢；索引范围锁放宽条件把共享锁挂在索引项或值域上，以略宽的锁范围换极低检查开销。",
+      "section": "sec_transactions_2pl_range"
+    },
+    {
+      "front": "悲观并发控制（2PL）与乐观并发控制（SSI）各自在什么负载下表现更好？",
+      "back": "高争用、接近满载时悲观控制较好，因为乐观控制会大量中止重试；系统有余量、争用不激烈时乐观控制（SSI）延迟和吞吐明显占优。",
+      "section": "pessimistic-versus-optimistic-concurrency-control"
+    },
+    {
+      "front": "SSI 是通过检测哪两类事件来抓住“基于过时前提决策”的？",
+      "back": "1）事务读取了 MVCC 规则跳过未提交写的旧版本，且提交时该写已提交；2）事务读取数据后被其他事务修改，通过索引非阻塞读标记触发通知且对方先提交。",
+      "section": "decisions-based-on-an-outdated-premise"
+    },
+    {
+      "front": "分布式原子提交为什么不能只给所有节点分别发送一次普通 commit 请求？",
+      "back": "网络丢包、单节点冲突或崩溃会导致部分节点提交、部分节点中止；而一旦某节点提交，新数据就会立即对其他事务可见，无法事后反悔撤回。",
+      "section": "sec_transactions_distributed"
+    },
+    {
+      "front": "两阶段提交（2PC）中哪两个时刻是“不归点（point of no return）”？",
+      "back": "1）参与者收到 prepare 后刷盘查冲突并回复“是”，即放弃反悔中止权；2）协调者收齐投票后把决断写入本地磁盘日志（提交点），之后必须无限重试到全员执行。",
+      "section": "a-system-of-promises"
+    },
+    {
+      "front": "2PC 遇到协调者崩溃时为什么参与者会陷入“存疑（in doubt）”状态并造成业务卡死？",
+      "back": "投“是”的参与者既不能擅自中止也不能擅自提交，只能等协调者重启读日志裁决；期间参与者必须一直持有写锁（2PL 下还有读锁），甚至日志丢失会永久持锁。",
+      "section": "holding-locks-while-in-doubt"
+    },
+    {
+      "front": "三阶段提交（3PC）为什么无法在真实分布式系统中取代 2PC？",
+      "back": "3PC 依赖网络延迟和节点响应时间有严格上界的同步假设；真实系统存在无界网络延迟和进程暂停，超时误判会直接破坏原子性。",
+      "section": "three-phase-commit"
+    },
+    {
+      "front": "为什么数据库内部分布式事务运转良好，而跨异构系统的 XA 事务却隐患重重？",
+      "back": "内部事务同构，可用共识复制协调者并直连分片、整合并发控制；XA 必须迁就最低公分母，把日志绑在应用进程本地且缺乏跨系统死锁检测与 SSI。",
+      "section": "sec_transactions_internal"
+    },
+    {
+      "front": "如何不用跨系统 2PC，仅靠本地事务实现消息消费的恰好一次语义？",
+      "back": "数据库建一张带唯一性约束的已处理消息 ID 表，在同一本地事务里插入消息 ID 并做业务写入，提交后再向消息代理 ack；利用幂等性扛住重投与并发重复。",
+      "section": "exactly-once-message-processing-revisited"
+    }
+  ],
+  "systems": [
+    { "name": "IBM System R", "role": "1975 年第一个 SQL 数据库，奠定了现代关系型数据库事务与隔离级别框架" },
+    { "name": "PostgreSQL", "role": "基于 txid 的 MVCC 代表系统，用“可重复读”指快照隔离，并最早实现可串行化快照隔离（SSI）" },
+    { "name": "MySQL (InnoDB)", "role": "默认采用比快照隔离更弱的可重复读（不检测丢失更新），其可串行化级别基于 2PL 和索引范围锁" },
+    { "name": "Oracle Database", "role": "默认读已提交，其名为“可串行化”的级别实为支持丢失更新检测的快照隔离" },
+    { "name": "Microsoft SQL Server", "role": "支持锁防脏读或 MVCC 版本的读已提交，快照隔离检测丢失更新，内存 OLTP/Hekaton 采用类似 SSI 乐观控制" },
+    { "name": "IBM Db2", "role": "使用读锁防止脏读，并用“可重复读”来指代基于 2PL 的可串行化" },
+    { "name": "VoltDB / H-Store", "role": "代表性实际串行执行内存数据库，要求用确定性存储过程执行并支持状态机复制，跨分片吞吐大幅下降" },
+    { "name": "Redis", "role": "单线程串行执行原子操作与 Lua 存储过程（脚本）" },
+    { "name": "CouchDB / Datomic / LMDB", "role": "采用写时复制不可变 B 树实现快照隔离，每个新树根即对应一个一致快照" },
+    { "name": "CockroachDB / TiDB / Spanner / FoundationDB / YugabyteDB", "role": "NewSQL 分布式关系型或键值数据库，结合分片、共识与内部两阶段提交/SSI 提供大规模 ACID 事务" },
+    { "name": "BadgerDB / HyPer", "role": "分别在嵌入式存储与高速内存库中采用了可串行化快照隔离（SSI）或类似乐观检查算法" },
+    { "name": "Cassandra / ScyllaDB / Aerospike", "role": "在单对象层面提供基于线性一致读与条件写入（CAS）的“轻量级事务”或强一致模式" },
+    { "name": "Narayana / JOTM / BTM / MSDTC", "role": "XA 事务中的独立或嵌入式事务协调者（事务管理器）实现" },
+    { "name": "ActiveMQ / HornetQ / MSMQ / IBM MQ", "role": "支持 X/Open XA 标准参与跨异构两阶段提交的传统消息代理" },
+    { "name": "Apache Kafka / Kafka Streams", "role": "支持内部分布式事务，并在流处理容错中采用类似幂等与偏移原子提交的恰好一次语义" },
+    { "name": "ActiveRecord / Django ORM", "role": "默认不自动重试中止事务的流行 ORM 框架，且容易让人写出不安全的读-改-写循环" }
+  ],
+  "demoIdeas": [
+    {
+      "title": "并发异常与隔离级别沙盒",
+      "section": "sec_transactions_isolation_levels",
+      "description": "让读者步进交错执行两个事务的读写时间线（覆盖银行转账查总余额、计数器递增、两名医生退班、会议室预订四个经典场景），切换读未提交、读已提交、快照隔离、2PL 与 SSI，直观看到每一步的 MVCC 版本链表、锁等待和最终是出错还是被中止。"
+    },
+    {
+      "title": "2PL 锁阻塞 vs SSI 警戒线对比器",
+      "section": "sec_detecting_writes_affect_reads",
+      "description": "模拟一条耗时的全表/范围只读分析查询与多条高频短写事务并发：在 2PL 模式下观察到所有写入被共享锁堵成队列、尾延迟飙升；切换到 SSI 后观察到只读快照无锁通过、读写交错时索引项上的警戒线如何触发先提交者胜与后提交者中止。"
+    },
+    {
+      "title": "2PC 故障注入与存疑锁实验室",
+      "section": "coordinator-failure",
+      "description": "展示协调者与两个数据库参与者的两阶段交互状态机，让读者在 prepare 前、参与者投“是”后、协调者写完提交日志后分别手动杀掉协调者或拔掉网线，观察参与者如何进入 in-doubt 状态并死死握住数据行锁，直至重启恢复或日志丢失陷入孤立存疑。"
+    }
+  ]
+}

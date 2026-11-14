@@ -1,0 +1,1267 @@
+{
+  "id": "ch9",
+  "num": 9,
+  "part": "II",
+  "title": "分布式系统的困境",
+  "titleEn": "The Trouble with Distributed Systems",
+  "tagline": "剖析部分失效、不可靠网络、时钟偏差与进程暂停的底层困境",
+  "coreQuestions": [
+    "为什么多台机器通过网络协作后，会打破单机编程“要么全好、要么全坏”的确定性假设？",
+    "在存在无界延迟的异步网络中，为什么只能靠超时检测故障，过短或过长又会引发什么问题？",
+    "为什么同步过的日历时钟依然不能用来排跨节点事件顺序，进程暂停又会怎样击穿分布式租约？",
+    "在节点彼此失联甚至可能撒谎的环境里，如何用多数派、栅栏令牌、系统模型与确定性测试守住正确性？"
+  ],
+  "summary": "本章系统梳理分布式系统独有的各类故障，为下章的容错算法打下基础。首先指出单机呈现确定性与整机崩溃，分布式系统却要直面非确定性的部分失效。随后剖析异步分组网络：丢包、排队拥塞与无界延迟使发送方无法分辨网络与节点故障，只能在等待与误判间权衡超时。接着拆解时钟与停顿陷阱：区分日历时钟与单调时钟，说明时钟漂移、置信区间与进程暂停如何击垮事件排序和租约安全。最后转向知识与真相：阐述多数派裁决、栅栏令牌防僵尸、拜占庭容错取舍，以及用系统模型、安全与活性属性和确定性模拟测试验证正确性。",
+  "takeaways": [
+    "部分失效加非确定性是分布式系统与单机最根本的区别：部分组件坏掉时其余部分照常运行，你甚至不知道请求是否成功。",
+    "在异步分组网络里，发出请求却收不到响应时，发送方无法区分请求丢失、节点宕机、响应丢失还是纯排队延迟。",
+    "TCP 的可靠仅限于包重传、排序与校验，不能保证对端应用收到并处理了请求；确认成功只能由应用层明确回复。",
+    "超时是通用的故障检测手段，但异步网络存在无界延迟：超时过长让用户久等，过短会把慢节点误判死亡引发重复执行和级联失效。",
+    "日历时钟可能因 NTP 重置或闰秒倒退，只宜记录时间点；单调时钟只增不减，适合测量超时和耗时，但跨机比较毫无意义。",
+    "只要时钟同步误差大于网络延迟，用日历时间戳配合 LWW 排序事件就可能丢写入；Spanner 靠暴露置信区间并在提交前等待误差窗口来确立因果顺序。",
+    "节点随时可能因 GC、锁争用或虚拟机挂起而暂停任意长时间，租约检查后仍可能过期，必须靠递增的栅栏令牌在存储端挡住僵尸写入。",
+    "现实工程通常采用“部分同步 + 崩溃恢复”模型，要求安全性在任何情况下都成立，并用模型检查、故障注入与确定性模拟测试验证实现。"
+  ],
+  "sections": [
+    {
+      "id": "sec_distributed_partial_failure",
+      "gist": "单机刻意隐藏物理故障呈现确定性，分布式系统却必须直面非确定性的部分失效。",
+      "points": [
+        "良好软件在单机上要么正常工作要么整机崩溃，把罕见硬件损坏抽象在底层。",
+        "多机联网后网络与硬件故障频发，部分节点坏掉而其余部分照常运转，即部分失效。",
+        "部分失效是非确定性的，但容忍它就能实现滚动升级并让整体比单节点更可靠。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_distributed_networks",
+      "gist": "无共享系统全靠异步分组网络通信，请求无回音时永远无法知道原因。",
+      "points": [
+        "数据中心以太网与互联网不保证数据包何时到达，甚至不保证一定到达。",
+        "请求丢包、排队延迟、节点宕机、进程暂停、响应丢包或响应延迟在发送方看来完全相同。",
+        "超时放弃后仍不知道对端是否收到或处理了请求，排队的旧包稍后仍可能送达。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_distributed_tcp",
+      "gist": "TCP 只保证网络包有序重传与校验，无法担保对端应用是否真的处理完请求。",
+      "points": [
+        "TCP 把大消息拆包重组并做拥塞与流量控制，但数据进缓冲区并不等于立即发出。",
+        "TCP 超时重传同样分不清丢的是请求包还是确认包，网线拔掉后最终只能报错断开。",
+        "内核确认送达后应用仍可能在消费前崩溃，确认处理成功必须靠应用层返回响应。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_distributed_network_faults",
+      "gist": "即使在受控的企业数据中心内，交换机故障、配置失误与单向丢包依然常见。",
+      "points": [
+        "中型数据中心研究显示每月约发生 12 次网络故障，冗余设备也防不住人为配错。",
+        "跨区通信或交换机拓扑重配置可让包延迟超过一分钟，且可能出现只通单向的非对称断裂。",
+        "网络分区与其余网络中断并无本质区别，未在故障下测试过的集群可能死锁或丢数据。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "id307",
+      "gist": "操作系统或交换机偶尔能提供明确出错信号，但通用故障检测只能依赖超时。",
+      "points": [
+        "端口无监听时的 RST/FIN、崩溃通知脚本、交换机接口或 ICMP 不可达只覆盖少数情形。",
+        "在多数故障下协议栈收不到任何明确错误反馈，只能重试等待后以超时宣告节点死亡。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_distributed_queueing",
+      "gist": "异步网络存在无界延迟，超时设长了响应慢，设短了会误杀慢节点并诱发雪崩。",
+      "points": [
+        "过早宣告节点死亡会让两个节点重复执行同一操作，或把负载转嫁他人引发级联失效。",
+        "现实网络既没有固定传输上限 d，服务器也不保证最坏处理时间 r，固定超时总有误判风险。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "network-congestion-and-queueing",
+      "gist": "延迟抖动多源于各级队列排队，自适应故障检测比固定超时更贴合云环境。",
+      "points": [
+        "交换机出口拥塞、目标机 CPU 调度排队、虚拟机暂停与 TCP 限速都会放大延迟波动。",
+        "在共享链路与物理机的多租户公有云里，吵闹邻居或链路饱和会加剧高百分位尾延迟。",
+        "UDP 省去重传与流控适合音视频，而 Phi 累积故障检测器能随实时抖动动态调整阈值。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_distributed_sync_networks",
+      "gist": "传统电话网靠全程预留固定带宽的电路实现同步与有界延迟，数据无须排队。",
+      "points": [
+        "电话网建立电路时沿着每一跳分配固定槽位，如 ISDN 每 250 微秒传输 16 位数据。",
+        "电路路径上不需要动态排队，因此端到端最大延迟是已知且恒定的有界延迟。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "can-we-not-simply-make-network-delays-predictable",
+      "gist": "互联网选择分组交换而非电路，是用延迟波动换取突发流量下的高资源利用率。",
+      "points": [
+        "电路会静态锁死带宽，传网页或文件这类突发流量要么猜低拖慢速度、要么猜高建不起。",
+        "分组交换动态争抢链路把每字节成本压到最低，ATM、InfiniBand 与 QoS 仅在特定场景折中。",
+        "多租户云与公网默认不开启严格 QoS，工程上仍必须假定无界延迟并靠实测调超时。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_distributed_clocks",
+      "gist": "多台机器各自的石英钟走速不一，加之网络传输耗时，让跨机确定时序格外棘手。",
+      "points": [
+        "应用依靠时钟判断超时与延迟等持续时间，以及发布时间、日志时间戳等时间点。",
+        "因通信非瞬时且存在硬件误差，不同节点只能靠 NTP 向外部高精度源做近似同步。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_distributed_monotonic_timeofday",
+      "gist": "计算机分日历时钟与单调时钟，两者语义与跳变特性截然不同，绝不能混用。",
+      "points": [
+        "日历时钟回答“现在几点”且可跨机近似对齐，但会因 NTP 重置、闰秒或夏令时跳变。",
+        "单调时钟像秒表只往前走，适合计算时间间隔，但绝对读数仅对本机有意义。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "time-of-day-clocks",
+      "gist": "日历时钟返回墙上历法时间，受 NTP 强制校时与闰秒跳变影响，不宜测时长。",
+      "points": [
+        "CLOCK_REALTIME 与 System.currentTimeMillis() 返回自 1970 年 UTC 纪元起的计数。",
+        "本地时钟快过服务器时可能被强行回拨，跨日或夏令时切换应统一用 UTC 避免歧义。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "monotonic-clocks",
+      "gist": "单调时钟只允许微调前进速率而不准倒跳，是测量超时与请求耗时的安全选择。",
+      "points": [
+        "CLOCK_MONOTONIC 与 System.nanoTime() 靠两次读数之差算耗时，分辨率可达微秒级。",
+        "NTP 最多只能以 ±0.05% 的速率渐进校准单调时钟，但跨机器或跨 CPU 槽绝对值不可比。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_distributed_clock_accuracy",
+      "gist": "石英钟温度漂移、NTP 拥塞误差、闰秒和虚拟机挂起让普通时钟很难真正精准。",
+      "points": [
+        "200 ppm 漂移意味着每天同步一次会差 17 秒，防火墙误阻断 NTP 更会让误差悄然扩大。",
+        "公网 NTP 最小误差约 35 毫秒，闰秒插拔秒与虚拟机暂停都会在应用视角造成时间跳跃。",
+        "金融高频场景靠 GPS、原子钟与 PTP 可把误差压到 100 微秒内，但成本高且怕信号干扰。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_distributed_clocks_relying",
+      "gist": "故障时钟不像断网那样立刻报错，依赖同步时钟的软件往往会静默丢失数据。",
+      "points": [
+        "硬件时钟走偏或 NTP 失效时大多数功能照常运转，破坏发生得极其隐蔽。",
+        "强依赖时钟同步的系统必须持续监控节点间时钟偏差，及时踢出偏离过远的节点。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_distributed_lww",
+      "gist": "就算 NTP 同步良好，拿日历时间戳做 LWW 排序仍可能违反因果并丢写。",
+      "points": [
+        "毫秒级微小偏差就足以让因果在后的写入拿到更小的时间戳，被节点当成旧数据丢弃。",
+        "Cassandra 等客户端直赋时间戳方案无法分辨先后写与并发写，落后时钟的写会长期失效。",
+        "NTP 精度受限于网络 RTT 无法彻底消序，更安全的跨节点排序依赖递增的逻辑时钟。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "clock-readings-with-a-confidence-interval",
+      "gist": "时钟读数实质是置信区间而非精确点，TrueTime 等会直接返回上下界。",
+      "points": [
+        "本地读数的总不确定性约为上次同步后预期漂移、服务器误差与网络 RTT 之和。",
+        "普通系统接口只返回单一数值隐藏了误差，TrueTime 则明确给出 [earliest, latest] 区间。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_distributed_spanner",
+      "gist": "Spanner 靠 GPS 压小误差区间，并在提交前等待区间消重来保快照序。",
+      "points": [
+        "分布式 MVCC 难以生成无瓶颈的全局单调事务 ID，改用物理时间戳必须解决区间重叠。",
+        "若两个事务置信区间完全不重叠则因果确定，Spanner 提交前故意等待最多约 7 毫秒区间消重。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_distributed_clocks_pauses",
+      "gist": "GC、锁争用、虚拟机挂起或换页可让进程在任意一行代码处停顿任意长时间。",
+      "points": [
+        "即使刚验证完租约还有 10 秒，线程也可能在真正写入前停顿 15 秒导致租约早已过期。",
+        "STW 垃圾回收、宿主机抢占窃取时间、意外磁盘 I/O、内存换页抖动或 SIGSTOP 均可触发停顿。",
+        "分布式节点没有共享内存互斥锁，必须假定自己随时可能无感休眠并错失外部状态变化。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_distributed_clocks_realtime",
+      "gist": "硬实时系统能从操作系统到内存管理彻底消除暂停，但成本昂贵且牺牲吞吐量。",
+      "points": [
+        "飞控或汽车安全气囊必须在严格截止时间前响应，错过即意味着物理灾难。",
+        "实现硬实时需要 RTOS、最坏执行时间分析与禁用动态分配，并不经济也不适合后端数据系统。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_distributed_gc_impact",
+      "gist": "现代并发 GC、无 GC 语言与主动摘流计划内停机能大幅削减垃圾回收暂停伤害。",
+      "points": [
+        "Java ZGC、Shenandoah 与 Go 回收器将停顿压到几毫秒，Swift 与 Rust 则在编译期或引用计数回收。",
+        "运行时若能预警即将完整 GC，可先切走流量再回收，或趁长命对象未满前像滚动升级般重启节点。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_distributed_truth",
+      "gist": "没有共享内存时节点只能靠网络消息猜外界状态，必须靠清晰的系统模型界定认知边界。",
+      "points": [
+        "收到回音前节点无法确知对端数据或生死，单靠本地视角推断极易陷入认知偏差。",
+        "分布式算法把允许的故障形式化为系统模型，从而能在贫瘠的底层保证之上证明正确性。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_distributed_majority",
+      "gist": "节点的生死或领导权不由它自己说了算，而必须交由超过半数的法定人数投票裁决。",
+      "points": [
+        "单向断网的节点或刚从长暂停苏醒的节点仍自认存活，但必须服从法定人数做出的下台决定。",
+        "任何系统同一时刻至多存在一个绝对多数派，既能在少数节点失效时运转又杜绝了双主冲突。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_distributed_lock_fencing",
+      "gist": "只靠带超时的分布式租约保护关键资源并不安全，暂停苏醒或延迟包都会引发脑裂损坏。",
+      "points": [
+        "原持有者若在租约检查后遇到长暂停，醒来时新持有者已上任，双方并发写入会写坏文件。",
+        "即便原节点立刻崩溃，它崩溃前发出却在网络里滞留的写请求迟到后仍会破坏新写入。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_distributed_fencing_tokens",
+      "gist": "锁服务授予租约时附上单调递增的栅栏令牌，存储端拒收较小令牌以彻底隔离僵尸。",
+      "points": [
+        "相比有滞后和互杀风险的 STONITH 断电机制，存储端核验令牌能同时挡住僵尸与网络延迟包。",
+        "ZooKeeper 的 zxid、etcd 修订号及对象存储的原子条件写入 CAS 均可充当隔离凭据。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "fencing-with-multiple-replicas",
+      "gist": "无主复制存储可用写入者的栅栏令牌作为时间戳最高位，靠法定人数与读修复覆盖僵尸写。",
+      "points": [
+        "把 34 放进时间戳最高位后，新持有者写出的任何时间戳都恒大于旧持有者 33 开头的版本。",
+        "即便僵尸侥幸写进失联的少数副本，后续仲裁读与读修复也会按更高令牌覆盖它。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_distributed_byzantine",
+      "gist": "拜占庭容错能抵御节点撒谎或伪造消息，但成本过高，普通数据中心系统通常不值得上。",
+      "points": [
+        "航空防辐射与互不信任的区块链需要 BFT，通常要求超过三分之二节点正常工作。",
+        "所有节点跑同一套代码时 BFT 防不住共性软件 bug 或同源漏洞入侵，数据中心靠认证与防火墙更务实。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "weak-forms-of-lying",
+      "gist": "假定节点诚实之余，仍可用校验和、输入清理与多 NTP 源防损坏与误配置。",
+      "points": [
+        "TCP/UDP 校验和偶有漏检，应用层校验或 TLS 加密能抓出驱动或网卡引发的报文损坏。",
+        "协议解析限制长度与数值范围防 DoS，NTP 客户端询问多个服务器剔除报时离群值。"
+      ],
+      "importance": 1
+    },
+    {
+      "id": "sec_distributed_system_model",
+      "gist": "建模真实系统最实用的是“部分同步 + 崩溃恢复”，还要警惕慢而不死的灰色失效。",
+      "points": [
+        "同步模型假设所有延迟与漂移有界，异步模型无时钟可用；部分同步允许偶尔突破上界。",
+        "崩溃停止假定节点一死永不复生，崩溃恢复允许带持久化磁盘重启，但内存状态全部丢失。",
+        "网卡跌速、疯狂 GC 或磨损 SSD 造成的灰色失效或慢失效节点，往往比直接宕机更难处理。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "defining-the-correctness-of-an-algorithm",
+      "gist": "算法正确性通过形式化约束属性来刻画，例如令牌生成的唯一性、单调序列与可用性。",
+      "points": [
+        "把业务期望提炼为可验证的形式化属性，算法在系统模型允许的全部场景下都要满足它们。",
+        "但全节点崩溃或网络永久断绝时无人能响应，因此需要进一步区分始终成立与条件成立的属性。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_distributed_safety_liveness",
+      "gist": "安全性保证“坏事绝不发生”且无条件成立，活性保证“好事最终发生”可附带恢复条件。",
+      "points": [
+        "安全属性一旦被破坏就可在具体时刻定位且无法挽回，如返回重复令牌；哪怕全网断绝也不许出错。",
+        "活性属性如可用性或最终一致性，允许在过半节点存活且网络最终恢复同步后才兑现。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "mapping-system-models-to-the-real-world",
+      "gist": "系统模型只是对物理现实的简化，生产代码仍需为磁盘损坏或节点失忆准备兜底措施。",
+      "points": [
+        "固件 bug 或误清空会让崩溃恢复模型依赖的稳定存储失效，进而击穿法定人数的持久化前提。",
+        "理论可假设极端故障不发生，但工程实现往往要在发现失信前提时快速报错退出交给运维。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_distributed_formal",
+      "gist": "分布式并发状态空间浩如烟海，需要把数学证明或形式化规范与随机化测试结合起来。",
+      "points": [
+        "单靠形式化证明能抓出潜伏很深的协议设计漏洞，但无法保证真实代码实现忠实于数学模型。",
+        "工业界越来越常把 TLA+ 等规范检查与模糊测试、属性测试及确定性模拟组合落地。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "model-checking-and-specification-languages",
+      "gist": "模型检查用 TLA+ 穷举状态找协议漏洞，但受限于状态爆炸与代码脱节。",
+      "points": [
+        "CockroachDB、TiDB、Kafka 都曾用模型检查抓出隐蔽 bug，TLA+ 也暴露过视图戳复制的歧义。",
+        "面对无限状态空间只能缩减规模或限步长，且需防止代码持续迭代后与最初的协议模型走样。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_fault_injection",
+      "gist": "故障注入人为制造断网、杀进程与坏盘，用 Jepsen 等框架实测容错表现。",
+      "points": [
+        "协调者调用 kill、umount 与防火墙规则等脚本随机拆毁环境，验证系统恢复后的数据一致性。",
+        "在生产环境常态化注入也称混沌工程，而 Jepsen 凭借内置注入器在众多流行库里抓出过关键缺陷。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "deterministic-simulation-testing",
+      "gist": "确定性模拟用虚拟时钟网络接管非确定源，让真实代码高速探索且可重放。",
+      "points": [
+        "相比只能验证简化模型的模型检查和难精确复现的故障注入，DST 直接压测真实系统代码。",
+        "落地分三层：应用层原生设计（FoundationDB、TigerBeetle）、运行时层（madsim）与机器层（Antithesis）。",
+        "但消除并发和 I/O 后仍要防哈希表遍历乱序或资源耗尽等残余非确定性；确定性思想也贯通事件溯源与工作流。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "summary",
+      "gist": "单机能解就别轻易分布；上了分布式，只能靠多数派、模型与测试驯服失灵。",
+      "points": [
+        "网络无界延迟、时钟不可靠与进程随时暂停让部分失效成为常态，只能靠多数派与共识协议协作。",
+        "不可靠并非物理铁律而是利用率与成本权衡的产物；现代系统选择便宜不可靠硬件配更强软件容错。"
+      ],
+      "importance": 3
+    }
+  ],
+  "concepts": [
+    {
+      "id": "partial-failure",
+      "name": "部分失效",
+      "en": "Partial Failure",
+      "aliases": [],
+      "def": "分布式系统中一部分节点或网络链路以不可预知的方式坏掉，同时其余部分仍照常运行的现象。",
+      "detail": "与单机“要么全好、要么整机崩溃”的确定性不同，部分失效是非确定性的：多节点操作有时成功有时失败，发送方甚至不知道操作究竟有没有生效。学会容忍部分失效，才能实现滚动升级并让整体比单节点更可靠。",
+      "section": "sec_distributed_partial_failure",
+      "importance": 3,
+      "systems": []
+    },
+    {
+      "id": "unreliable-network",
+      "name": "不可靠的网络",
+      "en": "Unreliable Network",
+      "aliases": [],
+      "def": "数据包可能丢失、乱序、被任意延迟甚至出现单向断裂，且发送方无法确知送达状态的通信环境。",
+      "detail": "无论是互联网还是公司自建数据中心，交换机故障、拓扑重配置、人为配错和链路切断都频繁发生。只要通过网络通信就必然面临失败，设计软件必须明确定义网络异常与恢复后的行为。",
+      "section": "sec_distributed_networks",
+      "importance": 3,
+      "systems": []
+    },
+    {
+      "id": "asynchronous-network",
+      "name": "异步网络",
+      "en": "Asynchronous Network",
+      "aliases": ["异步分组网络"],
+      "def": "允许节点任意发送数据包，但既不保证消息何时送达也不保证一定能送达的分组网络。",
+      "detail": "现代以太网和 IP 互联网都属于异步网络。发出请求迟迟未收到回音时，发送方掌握的唯一事实只有“尚未收到响应”，根本无法分辨是请求丢失、对方宕机、进程暂停还是响应延迟。",
+      "section": "sec_distributed_networks",
+      "importance": 3,
+      "systems": []
+    },
+    {
+      "id": "tcp",
+      "name": "TCP 传输控制协议",
+      "en": "Transmission Control Protocol",
+      "aliases": ["TCP"],
+      "def": "在不可靠包网络之上拆装字节流、重传丢包、恢复顺序并执行拥塞控制的传输协议。",
+      "detail": "TCP 常被称作“可靠传输”，但它的可靠性仅限于内核层面的包校验和有限重试。连接报错断开时你无从知道对端处理了多少数据，哪怕内核确认收到包，应用仍可能在处理前崩溃，真正确认必须依赖应用层响应。",
+      "section": "sec_distributed_tcp",
+      "importance": 2,
+      "systems": ["HTTP", "RPC", "QUIC"]
+    },
+    {
+      "id": "network-partition",
+      "name": "网络分区",
+      "en": "Network Partition",
+      "aliases": ["网络分裂", "netsplit"],
+      "def": "网络故障把集群切割成相互无法通信的两部分或几个孤岛的状态。",
+      "detail": "网络分区又称网络分裂，本质上与其他网络中断并无不同（注意切勿与存储层的“分片/分区”混淆）。有时网络只发生非对称断裂（如 A 通 B、B 通 C 但 A 不通 C），未妥善处理的集群在分区恢复后仍可能死锁或丢数。",
+      "section": "sec_distributed_network_faults",
+      "importance": 3,
+      "systems": []
+    },
+    {
+      "id": "failure-detection",
+      "name": "故障检测",
+      "en": "Failure Detection",
+      "aliases": ["失效检测"],
+      "def": "分布式系统自动识别某个节点是否宕机或失联，以便移出负载均衡或触发主从切换的机制。",
+      "detail": "尽管偶尔能收到目标端口的 RST/FIN、HBase 式进程崩溃脚本、交换机查询或 ICMP 不可达反馈，在大多数网络黑洞场景里协议栈什么也不返回，通用手段只有重试配合超时。",
+      "section": "id307",
+      "importance": 2,
+      "systems": ["HBase", "Akka", "Cassandra"]
+    },
+    {
+      "id": "timeout",
+      "name": "超时",
+      "en": "Timeout",
+      "aliases": [],
+      "def": "发送请求后等待有限时间仍无回复便放弃等待、宣告对方失效或请求失败的兜底机制。",
+      "detail": "异步网络里没有所谓“正确”的超时时间。超时太长让用户忍受高延迟，太短会把暂因负载尖峰变慢的节点误判死亡，进而造成重复执行操作、负载转移和级联失效，只能靠统计延迟分布和自适应算法权衡。",
+      "section": "sec_distributed_queueing",
+      "importance": 3,
+      "systems": []
+    },
+    {
+      "id": "unbounded-delay",
+      "name": "无界延迟",
+      "en": "Unbounded Delay",
+      "aliases": [],
+      "def": "数据包传输或节点响应耗时没有任何固定的时间上限，极端情况下可能长达数分钟的性质。",
+      "detail": "与能确保最大往返时间的虚构网络不同，现实中的异步网络会尽力传输但不承诺上限。哪怕大多数请求只要几毫秒，一次交换机重配置或路由抖动带来的长尾尖峰，就足以击穿按“通常耗时”写死的超时假设。",
+      "section": "sec_distributed_queueing",
+      "importance": 3,
+      "systems": []
+    },
+    {
+      "id": "network-congestion",
+      "name": "网络拥塞",
+      "en": "Network Congestion",
+      "aliases": ["网络拥塞与排队"],
+      "def": "多路流量同时挤向同一交换机端口或链路，造成缓冲区排队拉长甚至队列溢出丢包的现象。",
+      "detail": "除交换机排队外，目标机 CPU 忙碌引发的内核队列、虚拟机暂停引起的监控器缓冲，以及 TCP 限速排队都会大幅拉宽延迟分布。在资源共享的多租户云上，“吵闹邻居”会让尾部延迟剧烈抖动。",
+      "section": "network-congestion-and-queueing",
+      "importance": 2,
+      "systems": ["Amazon EBS", "Linux TC"]
+    },
+    {
+      "id": "phi-accrual-failure-detector",
+      "name": "Phi 累积故障检测器",
+      "en": "Phi Accrual Failure Detector",
+      "aliases": [],
+      "def": "持续统计节点响应时间及其抖动分布，动态估算节点真实失效概率的自适应检测算法。",
+      "detail": "由于固定超时在云环境延迟剧烈波动时很容易误判，Phi 累积故障检测器不再只看单一死阈值，而是随近期观测到的延迟分布动态输出怀疑度，Akka 与 Cassandra 等系统都用它来替代僵硬的固定超时。",
+      "section": "network-congestion-and-queueing",
+      "importance": 2,
+      "systems": ["Akka", "Cassandra"]
+    },
+    {
+      "id": "circuit-switching",
+      "name": "电路交换",
+      "en": "Circuit Switching",
+      "aliases": ["电路"],
+      "def": "在通话或会话开始时沿着整条路径预留固定独占带宽，直到结束才释放资源的通信方式。",
+      "detail": "传统固定电话网和 ISDN 是典型电路交换，数据在每一跳拥有预留槽位而无须排队。它适合码率恒定的语音通话，但用于网页和文件等突发流量时，带宽猜低会白慢、猜高会建链失败，还会造成大量空闲浪费。",
+      "section": "sec_distributed_sync_networks",
+      "importance": 2,
+      "systems": ["ISDN", "固定电话网络"]
+    },
+    {
+      "id": "packet-switching",
+      "name": "分组交换",
+      "en": "Packet Switching",
+      "aliases": [],
+      "def": "不预留固定带宽，而是把数据切包并让各节点动态争抢和共享链路带宽的通信方式。",
+      "detail": "以太网和 IP 协议都采用分组交换，专为“突发流量”优化，能最大化压榨固定链路成本。代价是包在交换机必须排队甚至丢弃，从而产生了无界延迟，证明延迟波动并非自然法则而是利用率取舍。",
+      "section": "can-we-not-simply-make-network-delays-predictable",
+      "importance": 2,
+      "systems": ["以太网", "IP", "ATM", "InfiniBand"]
+    },
+    {
+      "id": "synchronous-network",
+      "name": "同步网络",
+      "en": "Synchronous Network",
+      "aliases": [],
+      "def": "每一跳都已提前预留好发送资源、包无须排队且具有确定最大端到端延迟上限的网络。",
+      "detail": "在电路交换电话网里，每一跳都固定分好了时隙，因此能达到严格的有界延迟。除专用硬件和启用严苛 QoS 准入控制的私有环境外，公网和公有云数据中心并不提供同步网络保证。",
+      "section": "sec_distributed_sync_networks",
+      "importance": 2,
+      "systems": ["ISDN"]
+    },
+    {
+      "id": "time-of-day-clock",
+      "name": "日历时钟",
+      "en": "Time-of-Day Clock",
+      "aliases": ["墙上时钟", "wall-clock time"],
+      "def": "按照公历返回当前日期与墙上时刻（如自 1970 年 UTC 纪元起的毫秒数）的机器时钟。",
+      "detail": "对应 Linux 的 CLOCK_REALTIME 和 Java 的 System.currentTimeMillis()。尽管日常靠 NTP 对齐以便跨机记录事件时间戳，但当本地时钟快太多被强制回拨或遇上闰秒时，日历时钟可能突然往回跳，不能用于测量持续时间。",
+      "section": "time-of-day-clocks",
+      "importance": 3,
+      "systems": ["Linux CLOCK_REALTIME", "Java System.currentTimeMillis()"]
+    },
+    {
+      "id": "monotonic-clock",
+      "name": "单调时钟",
+      "en": "Monotonic Clock",
+      "aliases": [],
+      "def": "保证只往前走绝不倒退、专用于测量两点之间时间间隔的秒表式时钟。",
+      "detail": "对应 Linux 的 CLOCK_MONOTONIC 和 Java 的 System.nanoTime()。NTP 只允许在 ±0.05% 范围内微调其前进速率，不能让它跳跃；但它的绝对读数毫无意义，跨机器比较单调时钟值没有任何用处。",
+      "section": "monotonic-clocks",
+      "importance": 3,
+      "systems": ["Linux CLOCK_MONOTONIC", "Java System.nanoTime()"]
+    },
+    {
+      "id": "ntp",
+      "name": "NTP 网络时间协议",
+      "en": "Network Time Protocol",
+      "aliases": ["NTP"],
+      "def": "根据上级时间服务器（通常接有 GPS 或原子钟）报告的时间持续校准本机时钟的协议。",
+      "detail": "NTP 能把数据中心时钟校准到几毫秒到几十毫秒级别，也可通过渐进校准平滑速率或向多台服务器查询剔除异常节点。但它的最高精度受限于网络往返延迟，且易受防火墙阻断或错误服务器污染。",
+      "section": "sec_distributed_clock_accuracy",
+      "importance": 3,
+      "systems": ["Linux ntpd", "chrony"]
+    },
+    {
+      "id": "clock-drift",
+      "name": "时钟漂移",
+      "en": "Clock Drift",
+      "aliases": ["晶振漂移"],
+      "def": "机器上的物理石英晶体振荡器随温度等因素走得比标准时间略快或略慢的物理误差。",
+      "detail": "Google 按最高 200 ppm 估算服务器时钟漂移，即每 30 秒同步可漂 6 毫秒、每天同步可漂 17 秒。就算 NTP 正常运行，两次同步间隔内的晶振漂移依然决定了日历时钟准确度的理论上限。",
+      "section": "sec_distributed_clock_accuracy",
+      "importance": 2,
+      "systems": ["Google"]
+    },
+    {
+      "id": "clock-skew",
+      "name": "时钟偏差",
+      "en": "Clock Skew",
+      "aliases": [],
+      "def": "同一真实瞬间下，集群中不同机器的日历时钟读数彼此相差的时间距离。",
+      "detail": "节点时钟漂移、NTP 同步被防火墙拦截或虚拟机长时间挂起都会拉大时钟偏差。依赖同步时钟的系统必须持续监控节点间时钟偏差，并在误差越界时主动踢出异常节点，否则会引发静默数据丢失。",
+      "section": "sec_distributed_clocks_relying",
+      "importance": 2,
+      "systems": ["Cassandra", "ScyllaDB"]
+    },
+    {
+      "id": "clock-confidence-interval",
+      "name": "时钟置信区间",
+      "en": "Clock Confidence Interval",
+      "aliases": ["误差区间"],
+      "def": "表达真实当前时刻大概率落入的 [earliest, latest] 时间范围，而非单一时间点。",
+      "detail": "因为存在晶振漂移、上游时间源误差和网络往返延迟，纳秒级的时间戳并不代表纳秒级精度。普通系统调用隐瞒了置信区间，只有明确暴露误差范围才能判断两件跨节点事件到底谁先谁后。",
+      "section": "clock-readings-with-a-confidence-interval",
+      "importance": 3,
+      "systems": ["Google Spanner", "Amazon ClockBound", "YugabyteDB"]
+    },
+    {
+      "id": "truetime",
+      "name": "TrueTime API",
+      "en": "Google TrueTime",
+      "aliases": ["TrueTime"],
+      "def": "Google Spanner 使用的时钟接口，查询时间时返回 [earliest, latest] 置信区间。",
+      "detail": "借助数据中心部署的 GPS 接收器与原子钟，TrueTime 将时钟不确定性压在约 7 毫秒内。Spanner 在读写事务提交前故意等待一个置信区间长度，以此确保跨数据中心事务时间戳完全不重叠并维持全局快照因果序。",
+      "section": "clock-readings-with-a-confidence-interval",
+      "importance": 2,
+      "systems": ["Google Spanner", "Amazon ClockBound"]
+    },
+    {
+      "id": "process-pause",
+      "name": "进程暂停",
+      "en": "Process Pause",
+      "aliases": [],
+      "def": "运行中的线程或进程在任意代码位置被突然挂起数秒甚至数分钟，恢复后毫无察觉的现象。",
+      "detail": "STW 垃圾回收、虚拟机实时迁移或 CPU 窃取时间、锁争用、意外同步磁盘 I/O（如类加载）、内存换页抖动和 SIGSTOP 信号都能引发进程暂停。分布式代码哪怕刚验证过租约有效，下一行仍可能已停顿到租约过期。",
+      "section": "sec_distributed_clocks_pauses",
+      "importance": 3,
+      "systems": ["JVM", "Go Runtime"]
+    },
+    {
+      "id": "hard-real-time",
+      "name": "硬实时系统",
+      "en": "Hard Real-Time System",
+      "aliases": ["硬实时"],
+      "def": "经过软件栈全层设计、确保在任何情况下都能赶在规定截止时间前响应的确定性系统。",
+      "detail": "用于飞控、火箭与汽车安全气囊等安全攸关设备，依赖 RTOS 调度、最坏执行时间分析与限制动态内存分配来消除暂停。它的开发成本极高且往往牺牲整体吞吐量，并不适合通用服务器端数据处理系统。",
+      "section": "sec_distributed_clocks_realtime",
+      "importance": 2,
+      "systems": ["RTOS", "嵌入式飞控系统"]
+    },
+    {
+      "id": "system-model",
+      "name": "系统模型",
+      "en": "System Model",
+      "aliases": [],
+      "def": "用来形式化界定分布式算法可以做哪些时序假设与节点失效假设的数学抽象。",
+      "detail": "把现实系统的混乱提炼成清晰约束，按时序分同步、部分同步与异步模型，按节点失效分崩溃停止、崩溃恢复和拜占庭故障。算法只要能证明在选定系统模型下成立，就能脱离具体硬件差异稳定工作。",
+      "section": "sec_distributed_system_model",
+      "importance": 3,
+      "systems": []
+    },
+    {
+      "id": "lease",
+      "name": "租约",
+      "en": "Lease",
+      "aliases": [],
+      "def": "带有过期时间的分布式排他锁，原持有者失联超时后锁权限可自动移交给新节点。",
+      "detail": "常用于保证单分片主库唯一性或文件排他访问。但切忌以为拿了租约就万无一失：进程暂停或网络超长延迟会让多个节点同时自以为持有有效租约，造成脑裂写坏数据，必须搭配栅栏令牌使用。",
+      "section": "sec_distributed_lock_fencing",
+      "importance": 3,
+      "systems": ["ZooKeeper", "etcd", "Chubby"]
+    },
+    {
+      "id": "stonith",
+      "name": "STONITH",
+      "en": "Shoot The Other Node In The Head",
+      "aliases": ["击毙另一个节点"],
+      "def": "通过切断电源、关停虚拟机或断开网络来强行杀掉疑似僵尸节点的硬隔离手段。",
+      "detail": "虽然简单粗暴，但 STONITH 无法拦住节点崩溃前已发出的滞留网络数据包，甚至可能出现节点相互关停或下手太晚时数据早已被损坏的问题，不如存储端核验栅栏令牌彻底。",
+      "section": "sec_distributed_fencing_tokens",
+      "importance": 1,
+      "systems": ["数据中心电源管理"]
+    },
+    {
+      "id": "fencing-token",
+      "name": "栅栏令牌",
+      "en": "Fencing Token",
+      "aliases": ["隔离令牌", "序列器", "sequencer"],
+      "def": "锁服务每次授予锁或租约时附带的单调递增数字，用于在存储端识别并拦截过期持有者。",
+      "detail": "客户端写存储时必须附带令牌；存储端记住见过的最大令牌并拒绝较小令牌的写入。新主拿到令牌 34 完成首写后，任何携带 33 的暂停僵尸或延迟网络包都会被拦截。无主存储还可用它作时间戳最高位结合读修复隔离。",
+      "section": "sec_distributed_fencing_tokens",
+      "importance": 3,
+      "systems": ["Google Chubby", "ZooKeeper", "etcd", "Hazelcast FencedLock", "Kafka"]
+    },
+    {
+      "id": "byzantine-fault",
+      "name": "拜占庭故障",
+      "en": "Byzantine Fault",
+      "aliases": ["任意故障"],
+      "def": "节点不遵守协议规则、发出任意错误乃至相互矛盾或欺骗性消息的极端故障形式。",
+      "detail": "取名自“拜占庭将军问题”：多方协作中混入发假消息的叛徒。相比假定节点“缓慢或崩溃但诚实”的普通崩溃模型，拜占庭故障防不胜防，连栅栏令牌也能靠直接伪造大号数字绕过。",
+      "section": "sec_distributed_byzantine",
+      "importance": 3,
+      "systems": ["比特币", "区块链", "航空飞控"]
+    },
+    {
+      "id": "byzantine-fault-tolerance",
+      "name": "拜占庭容错 BFT",
+      "en": "Byzantine Fault Tolerance",
+      "aliases": ["BFT"],
+      "def": "即使存在恶意撒谎节点或网络攻击，系统仍能保证正确达成一致与运行的容错能力。",
+      "detail": "主流 BFT 算法代价高昂且通常要求超过三分之二的节点正常。它在航空航天抗辐射和无中央权威的区块链里极为关键，但对同属一个组织控制、跑相同代码的企业数据中心并不划算，也防不住共性软件 bug。",
+      "section": "sec_distributed_byzantine",
+      "importance": 2,
+      "systems": ["航空航天系统", "比特币"]
+    },
+    {
+      "id": "partially-synchronous-model",
+      "name": "部分同步模型",
+      "en": "Partially Synchronous Model",
+      "aliases": ["部分同步"],
+      "def": "系统大多数时候满足延迟和漂移上界，但允许偶尔突破上界并出现任意长延迟的时序模型。",
+      "detail": "纯同步模型在无界延迟面前不切实际，纯异步模型限制太死几乎没时钟可用；部分同步最贴近真实网络与操作系统，允许暂时的网络断裂和进程停顿，只要假定网络最终能恢复正常运转即可。",
+      "section": "sec_distributed_system_model",
+      "importance": 3,
+      "systems": []
+    },
+    {
+      "id": "crash-stop-fault",
+      "name": "崩溃停止故障",
+      "en": "Crash-Stop Fault",
+      "aliases": ["故障停止", "fail-stop"],
+      "def": "假定节点只有突然彻底崩溃这一种失效方式，且崩溃后永远不再恢复重启的失效模型。",
+      "detail": "崩溃停止模型假设最简单，分析分布式算法时更容易推导，但与现实中服务器重启或网络重连的普遍情况不符，通常需要更贴近现实的崩溃恢复模型。",
+      "section": "sec_distributed_system_model",
+      "importance": 2,
+      "systems": []
+    },
+    {
+      "id": "crash-recovery-fault",
+      "name": "崩溃恢复故障",
+      "en": "Crash-Recovery Fault",
+      "aliases": ["崩溃恢复"],
+      "def": "允许节点随时崩溃并在未知时间后重启恢复，持久化磁盘数据得以保留但内存状态丢失的模型。",
+      "detail": "“部分同步 + 崩溃恢复”是对现实分布式数据库建模最有用的组合。工程实现时仍要提防盘数据损坏或固件失灵导致节点“失忆”，违背法定人数算法对稳定存储的假设。",
+      "section": "sec_distributed_system_model",
+      "importance": 2,
+      "systems": []
+    },
+    {
+      "id": "gray-failure",
+      "name": "灰色失效",
+      "en": "Gray Failure",
+      "aliases": ["跛行节点", "慢失效", "fail-slow", "limping node"],
+      "def": "节点未完全崩溃且仍能回应健康检查，但吞吐暴跌或局部线程卡死而干不了正事的半残状态。",
+      "detail": "例如千兆网卡因驱动 bug 掉到 1 Kb/s、频繁满内存 GC、磨损 SSD 延迟剧烈波动或后台线程死锁。因为心跳探测仍在超时线上喘息，跛行节点甚至比直接宕机更难被故障检测机制及时踢出。",
+      "section": "sec_distributed_system_model",
+      "importance": 2,
+      "systems": []
+    },
+    {
+      "id": "safety-and-liveness",
+      "name": "安全性与活性",
+      "en": "Safety and Liveness",
+      "aliases": ["安全属性与活性属性"],
+      "def": "刻画算法正确性的两类核心属性：安全性指坏事绝不发生，活性指好事最终一定会发生。",
+      "detail": "安全属性被破坏能精确定位到某次错误操作且不可挽回（如返回重复令牌），因此要求在系统模型允许的任何糟糕情形下无条件成立；活性属性（如可用性和最终一致性）则允许附加“多数派存活且网络终会恢复”等条件。",
+      "section": "sec_distributed_safety_liveness",
+      "importance": 3,
+      "systems": []
+    },
+    {
+      "id": "formal-methods",
+      "name": "形式化方法",
+      "en": "Formal Methods",
+      "aliases": ["形式化验证"],
+      "def": "用数学语言严格描述算法并通过演绎证明或状态探索核实其始终满足正确性属性的技术。",
+      "detail": "面对并发、部分失效和任意延迟构成的指数级状态空间，人工推理极易漏掉边界条件。形式化验证能提前在协议层面扫除隐患，但要与实测结合才能确保实际代码实现没有偏离模型。",
+      "section": "sec_distributed_formal",
+      "importance": 2,
+      "systems": ["AWS", "TLA+", "Gallina", "FizzBee"]
+    },
+    {
+      "id": "model-checking",
+      "name": "模型检查",
+      "en": "Model Checking",
+      "aliases": ["模型检查器"],
+      "def": "用 TLA+ 等规范语言编写简化协议模型，由检查器系统性穷举状态空间以检验不变量的方法。",
+      "detail": "CockroachDB、TiDB、Kafka 和视图戳复制研究都用它发现过隐蔽缺陷。受限于无限状态空间，模型检查通常需限定步数或缩小规模，且要防范代码演进与协议规范脱节。",
+      "section": "model-checking-and-specification-languages",
+      "importance": 2,
+      "systems": ["TLA+", "Gallina", "FizzBee", "CockroachDB", "TiDB", "Kafka"]
+    },
+    {
+      "id": "fault-injection",
+      "name": "故障注入",
+      "en": "Fault Injection",
+      "aliases": ["故障注入测试"],
+      "def": "在运行环境中人为触发断网、杀进程、停盘等故障，以检验系统实现容错能力的测试技术。",
+      "detail": "由协调者调度本地或远程脚本执行 kill、umount 与防火墙拦截规则。相比单靠人工编写脚本，Jepsen 这类集成了多系统与预置注入器的框架在广泛使用的数据库里发现过大量致命一致性缺陷。",
+      "section": "sec_fault_injection",
+      "importance": 2,
+      "systems": ["Jepsen", "Chaos Monkey"]
+    },
+    {
+      "id": "deterministic-simulation-testing",
+      "name": "确定性模拟测试",
+      "en": "Deterministic Simulation Testing",
+      "aliases": ["DST"],
+      "def": "用模拟网络、I/O 和时钟替换一切非确定因素，使模拟器能高速探索并精确复现真实代码缺陷。",
+      "detail": "测试对象是实际生产代码而非简化模型，能在几秒内跳过超时长等并支持失败用例 100% 重放。实现分三层：应用层（FoundationDB Flow、TigerBeetle）、运行时层（FrostDB、Rust madsim）和定制虚拟机监控器机器层（Antithesis）。",
+      "section": "deterministic-simulation-testing",
+      "importance": 3,
+      "systems": ["FoundationDB", "TigerBeetle", "FrostDB", "madsim", "Antithesis"]
+    },
+    {
+      "id": "determinism",
+      "name": "确定性",
+      "en": "Determinism",
+      "aliases": [],
+      "def": "相同输入和初始状态下，函数或系统每次运行永远产生完全一致输出的性质。",
+      "detail": "消除非确定性是驯服分布式困境的通用利器。除支撑 DST 外，事件溯源重放日志、工作流引擎持久化执行以及状态机复制（基于语句复制和串行存储过程）都依赖确定性，但仍需提防哈希表遍历乱序或资源耗尽。",
+      "section": "deterministic-simulation-testing",
+      "importance": 2,
+      "systems": ["FoundationDB", "TigerBeetle"]
+    }
+  ],
+  "relations": [
+    { "from": "partial-failure", "to": "distributed-system", "type": "part-of", "label": "是分布式系统区别于单机的核心决定性特征" },
+    { "from": "shared-nothing-architecture", "to": "unreliable-network", "type": "uses", "label": "各节点无共享内存，只能经由不可靠网络协作" },
+    { "from": "fault-tolerance", "to": "partial-failure", "type": "solves", "label": "把容忍局部组件损坏做进软件维持整体可用" },
+    { "from": "rolling-upgrade", "to": "fault-tolerance", "type": "uses", "label": "依赖容忍单节点短暂下线的能力不停机升级" },
+    { "from": "asynchronous-network", "to": "unreliable-network", "type": "is-a", "label": "既不保证送达也不承诺上限的现代主流网络" },
+    { "from": "tcp", "to": "unreliable-network", "type": "related", "label": "只保证包重传与排序，不保证对端应用已处理" },
+    { "from": "tcp", "to": "backpressure", "type": "uses", "label": "利用拥塞与流量控制避免发送方压垮网络" },
+    { "from": "network-partition", "to": "unreliable-network", "type": "is-a", "label": "集群被故障切成孤岛的典型网络中断形态" },
+    { "from": "failure-detection", "to": "timeout", "type": "uses", "label": "没有明确错误回音时只能靠超时判定节点死亡" },
+    { "from": "unbounded-delay", "to": "asynchronous-network", "type": "part-of", "label": "分组交换不设限导致传输耗时没有固定上限" },
+    { "from": "unbounded-delay", "to": "timeout", "type": "causes", "label": "让任何固定超时都有把慢节点误判死亡的风险" },
+    { "from": "timeout", "to": "metastable-failure", "type": "causes", "label": "超时过短引发负载转移，可能拖垮相邻节点导致雪崩" },
+    { "from": "network-congestion", "to": "unbounded-delay", "type": "causes", "label": "交换机排队、CPU 抢占与重传制造大幅延迟波动" },
+    { "from": "phi-accrual-failure-detector", "to": "failure-detection", "type": "implements", "label": "依据实时延迟抖动分布动态计算节点失效概率" },
+    { "from": "circuit-switching", "to": "synchronous-network", "type": "implements", "label": "沿路径每跳预留固定槽位实现有界同步传输" },
+    { "from": "packet-switching", "to": "asynchronous-network", "type": "implements", "label": "按包动态争抢带宽以最大化突发流量利用率" },
+    { "from": "packet-switching", "to": "circuit-switching", "type": "contrasts", "label": "用排队波动换利用率对比静态预留换有界延迟" },
+    { "from": "time-of-day-clock", "to": "monotonic-clock", "type": "contrasts", "label": "记录历法时间点且会跳变对比单机秒表只增不减" },
+    { "from": "ntp", "to": "time-of-day-clock", "type": "uses", "label": "定期向高精度源校准日历时钟但可能强制回拨" },
+    { "from": "clock-drift", "to": "clock-skew", "type": "causes", "label": "各机晶振走速不同令两台机器时间逐渐拉大差距" },
+    { "from": "clock-skew", "to": "last-write-wins", "type": "causes", "label": "几毫秒偏差就足以让LWW按错时间戳静默丢写入" },
+    { "from": "logical-clock", "to": "time-of-day-clock", "type": "contrasts", "label": "靠递增计数器保相对因果序，避免物理时钟误差" },
+    { "from": "version-vector", "to": "last-write-wins", "type": "contrasts", "label": "追踪因果依赖与并发写，不像 LWW 直接丢更新" },
+    { "from": "clock-confidence-interval", "to": "clock-skew", "type": "related", "label": "把同步偏差与漂移显式量化为时间误差上下界" },
+    { "from": "truetime", "to": "clock-confidence-interval", "type": "implements", "label": "返回当前时刻的 [earliest, latest] 置信区间" },
+    { "from": "truetime", "to": "snapshot-isolation", "type": "enables", "label": "提交前等误差区间消重来支撑 Spanner 全局 MVCC 快照" },
+    { "from": "truetime", "to": "mvcc", "type": "enables", "label": "用物理时间戳区间确立跨分片一致事务版本号" },
+    { "from": "process-pause", "to": "lease", "type": "causes", "label": "租约检查后线程停顿过期，恢复后仍按有效状态写入" },
+    { "from": "hard-real-time", "to": "process-pause", "type": "solves", "label": "靠 RTOS 与禁用动态分配彻底消除意外暂停" },
+    { "from": "lease", "to": "split-brain", "type": "causes", "label": "缺乏存储端隔离时暂停或延迟包会引发双主写坏数据" },
+    { "from": "quorum", "to": "partial-failure", "type": "solves", "label": "把节点生死与领导权交给多数派投票而不是单节点自断" },
+    { "from": "consensus", "to": "lease", "type": "enables", "label": "基于共识的锁服务保障租约授予与令牌单调递增" },
+    { "from": "fencing-token", "to": "split-brain", "type": "solves", "label": "存储端拒收旧令牌请求彻底阻断僵尸与滞留包写入" },
+    { "from": "stonith", "to": "fencing-token", "type": "contrasts", "label": "强行杀进程防不住滞留网络包，不如令牌隔离彻底" },
+    { "from": "fencing-token", "to": "epoch-number", "type": "related", "label": "与 Kafka 纪元号、Raft 任期号发挥相同隔离作用" },
+    { "from": "compare-and-set", "to": "fencing-token", "type": "related", "label": "对象存储用条件写入防并发覆写，起类似隔离效果" },
+    { "from": "fencing-token", "to": "read-repair", "type": "related", "label": "无主复制把令牌置入时间戳高位再靠仲裁读覆盖僵尸写" },
+    { "from": "byzantine-fault-tolerance", "to": "byzantine-fault", "type": "solves", "label": "在部分节点撒谎或恶意篡改消息下维持超过 2/3 共识" },
+    { "from": "byzantine-fault", "to": "fencing-token", "type": "causes", "label": "恶意节点可直接伪造大号令牌从而击穿普通栅栏机制" },
+    { "from": "partially-synchronous-model", "to": "system-model", "type": "is-a", "label": "平时同步、允许偶尔出现无界延迟的现实网络模型" },
+    { "from": "crash-stop-fault", "to": "system-model", "type": "is-a", "label": "假设节点一旦崩溃就永远消失的简化失效模型" },
+    { "from": "crash-recovery-fault", "to": "system-model", "type": "is-a", "label": "允许节点携持久化盘状态重启但内存丢失的失效模型" },
+    { "from": "gray-failure", "to": "failure-detection", "type": "causes", "label": "慢而不死的节点仍能通过心跳检查，极难被超时踢出" },
+    { "from": "safety-and-liveness", "to": "system-model", "type": "part-of", "label": "用于形式化评估算法在给定模型下正确性的两条标尺" },
+    { "from": "eventual-consistency", "to": "safety-and-liveness", "type": "is-a", "label": "典型的“最终满足”活性属性而非安全性保证" },
+    { "from": "model-checking", "to": "formal-methods", "type": "is-a", "label": "用 TLA+ 等规范语言穷举状态检验协议不变量" },
+    { "from": "fault-injection", "to": "chaos-engineering", "type": "enables", "label": "在生产环境系统化注入网络与机器故障暴露弱点" },
+    { "from": "deterministic-simulation-testing", "to": "determinism", "type": "uses", "label": "接管时钟、I/O 与网络把分布式缺陷转化为可重放用例" },
+    { "from": "deterministic-simulation-testing", "to": "model-checking", "type": "contrasts", "label": "直接验证真实生产代码并可重放，不限于简化规范模型" },
+    { "from": "deterministic-simulation-testing", "to": "fault-injection", "type": "contrasts", "label": "比实网故障注入控制粒度更细且支持 100% 精确复现" },
+    { "from": "determinism", "to": "event-sourcing", "type": "enables", "label": "确保重放历史事件日志总能重建完全相同的物化视图" },
+    { "from": "determinism", "to": "workflow-engine", "type": "enables", "label": "确定性工作流定义是崩溃后安全恢复持久化执行的前提" },
+    { "from": "determinism", "to": "state-machine-replication", "type": "enables", "label": "各副本按相同顺序独立执行确定性命令以保状态一致" }
+  ],
+  "comparisons": [
+    {
+      "title": "电路交换 vs 分组交换",
+      "section": "can-we-not-simply-make-network-delays-predictable",
+      "headers": ["对比维度", "电路交换（如传统电话网）", "分组交换（如以太网 / IP）"],
+      "rows": [
+        ["带宽分配方式", "建立电路时静态独占固定带宽", "动态争抢并按需共享链路带宽"],
+        ["排队与延迟", "每一跳均已预留槽位，无须排队，有界延迟", "交换机按包排队，繁忙时拥塞丢包，无界延迟"],
+        ["突发流量适配", "差：猜低白慢，猜高建链失败，空闲也浪费", "极佳：空闲不占资源，传输时竭尽当前可用带宽"],
+        ["链路利用率与成本", "利用率低，每字节硬件分摊成本高", "利用率最大化，数据中心与公网成本极低"]
+      ],
+      "note": "网络延迟波动不是自然法则，而是“低延迟确定性”与“高利用率低成本”之间的主动权衡。"
+    },
+    {
+      "title": "日历时钟 vs 单调时钟",
+      "section": "sec_distributed_monotonic_timeofday",
+      "headers": ["对比维度", "日历时钟（Time-of-Day）", "单调时钟（Monotonic）"],
+      "rows": [
+        ["回答的问题", "现在是哪天几点（绝对时间点）", "从起点到现在过了多久（持续时间）"],
+        ["常见 API", "CLOCK_REALTIME、System.currentTimeMillis()", "CLOCK_MONOTONIC、System.nanoTime()"],
+        ["跳变与回拨", "会：NTP 强制重置、闰秒、夏令时都会跳变", "不会：保证只往前走，NTP 只能微调速率（±0.05%）"],
+        ["跨机器可比性", "经 NTP 校准后近似对齐，但仍有偏差风险", "绝对值无意义，不同机器单调时钟无法比较"],
+        ["正确用途", "日志时间戳、文章发布时间（优先选 UTC）", "请求超时计时、响应耗时与 P99 延迟统计"]
+      ],
+      "note": "绝不要用日历时钟测耗时或超时，也绝不要用物理时钟直接为跨节点并发写入定因果序。"
+    },
+    {
+      "title": "三种时序系统模型对比",
+      "section": "sec_distributed_system_model",
+      "headers": ["模型", "时序假设", "贴近现实程度", "工程影响"],
+      "rows": [
+        ["同步模型", "网络延迟、进程暂停、时钟漂移均有已知固定上界", "对绝大多数系统不现实", "工程上一旦出现长暂停或拥塞即击穿假设"],
+        ["部分同步模型", "大多数时候满足上界，但允许偶尔突破且任意大", "最贴近真实数据中心与公有云", "安全性需无条件成立，活性假定最终恢复同步"],
+        ["异步模型", "不做任何时序假设，甚至没有可用时钟和超时", "极端严格但理论普适性强", "限制极大，许多问题在此模型下根本无解"]
+      ]
+    },
+    {
+      "title": "四种节点失效模型对比",
+      "section": "sec_distributed_system_model",
+      "headers": ["失效模型", "节点行为假定", "典型隐患与处理难度"],
+      "rows": [
+        ["崩溃停止（Crash-Stop）", "只有彻底崩溃一种死法，从此永不再恢复", "最理想化，脱离真实运维中节点重启的常态"],
+        ["崩溃恢复（Crash-Recovery）", "可随时崩溃并重启，稳定磁盘保留，内存状态丢失", "最实用，但现实还要提防固件 bug 或坏盘导致“失忆”"],
+        ["灰色失效（Fail-Slow）", "仍回应心跳检查，但性能暴跌或部分线程死锁卡住", "比彻底宕机更难处理，传统超时故障检测难以及时踢出"],
+        ["拜占庭故障（Byzantine）", "可发出任意错误、矛盾或蓄意欺骗的响应", "协议极其昂贵（需超 2/3 节点正常），通常仅用于航天或公链"]
+      ]
+    },
+    {
+      "title": "模型检查 vs 故障注入 vs 确定性模拟测试（DST）",
+      "section": "deterministic-simulation-testing",
+      "headers": ["对比维度", "模型检查（TLA+ 等）", "故障注入（Jepsen 等）", "确定性模拟测试（DST）"],
+      "rows": [
+        ["验证对象", "用规范语言编写的简化协议模型", "真实运行的多节点生产代码与系统", "接管了调度与非确定源的真实生产代码"],
+        ["探索范围与速度", "系统化穷举受限状态，但易遇状态爆炸", "受限于真实时钟和操作系统执行，覆盖有限", "模拟时钟加速快进，随机覆盖海量边界时序"],
+        ["缺陷复现能力", "直接输出反例状态轨迹", "很难精确复现触发失败的毫秒级并发时序", "记录种子或调度序列即可 100% 精确重放"],
+        ["主要局限", "模型可能与持续演进的真实代码逐渐脱节", "编写跨机器注入脚本繁琐，干扰排查慢", "需极力清除哈希表遍历乱序等残余非确定性"]
+      ],
+      "note": "顶尖分布式团队（如 AWS、FoundationDB、CockroachDB）常将三者组合使用，兼顾协议设计与代码实现。"
+    }
+  ],
+  "pitfalls": [
+    {
+      "myth": "TCP 是“可靠传输”协议，只要 send() 不报错或对方收到了 ACK，对方就一定处理了请求。",
+      "truth": "TCP 的确认只说明对端操作系统内核收到了数据包，甚至连数据写进本地缓冲区也不代表已经发出。对端应用程序可能在处理数据前崩溃，确认处理成功必须由应用层显式返回响应。",
+      "section": "sec_distributed_tcp"
+    },
+    {
+      "myth": "只要把超时设得够短，就能迅速发现坏掉的节点，几乎没有坏处。",
+      "truth": "异步网络存在无界延迟。超时太短会把只是遇到短暂负载峰值或网络拥塞的正常节点误判死亡，导致操作被重复执行，并将负载转嫁给其他节点诱发级联雪崩。",
+      "section": "sec_distributed_queueing"
+    },
+    {
+      "myth": "配置好局域网 NTP 后时钟偏差只有几毫秒，用时间戳和“最后写入者胜（LWW）”解决写冲突就够安全了。",
+      "truth": "只要时钟同步误差大于网络延迟（如跨节点写间隔不到 3 毫秒），因果在后的写入就可能拿到更小的时间戳，被 LWW 当成过期数据静默丢弃且不报任何错误，还可能让落后节点长时间无法覆盖快节点的数据。",
+      "section": "sec_distributed_lww"
+    },
+    {
+      "myth": "代码里用 lease.expiryTime - now > 10s 检查过租约还有富余，紧接着写入存储就一定是安全的。",
+      "truth": "先不论日历时钟偏差，单是线程在检查通过与发出写请求之间就可能遇到 GC、虚拟机挂起或磁盘换页，停顿 15 秒甚至更久；等它苏醒写入时租约早已过期，必须靠存储端检查递增的栅栏令牌拦截。",
+      "section": "sec_distributed_clocks_pauses"
+    },
+    {
+      "myth": "只要靠 STONITH 断电或断开失联节点的网络，就能彻底挡住僵尸节点的写入。",
+      "truth": "一方面僵尸可能在断电前就已经把写坏的数据写进去了，或出现节点互杀；另一方面即便僵尸早已崩溃，它崩溃前发出却滞留在交换机队列里的延迟网络包，仍会在新持有者上任后才到达存储端破坏数据。",
+      "section": "sec_distributed_fencing_tokens"
+    },
+    {
+      "myth": "让系统支持拜占庭容错（BFT），就能顺便防住软件 bug 和黑客入侵。",
+      "truth": "绝大多数系统里所有节点运行着完全相同的软件代码。如果代码本身有 bug，全员会同时犯错；如果存在安全漏洞，攻击者攻陷一个节点往往就能攻陷全部节点。数据中心防攻击仍需靠认证、加密和访问控制。",
+      "section": "sec_distributed_byzantine"
+    },
+    {
+      "myth": "只要节点能用崩溃恢复模型并把数据刷进非易失磁盘，法定人数算法就永远不会出错。",
+      "truth": "现实中硬盘可能损坏、被人为误清空，或服务器固件 bug 导致重启后识别不到磁盘。节点一旦“失忆”忘掉先前确认过的数据，就会破坏法定人数条件，工程代码仍需准备兜底检测与报错机制。",
+      "section": "mapping-system-models-to-the-real-world"
+    }
+  ],
+  "quiz": [
+    {
+      "q": "某微服务通过 TCP 连接向远程支付服务发送了一笔扣款请求，随后在等待回包时遭遇 TCP 连接意外重置报错。此时发送方能确切知道什么？",
+      "options": [
+        "因为 TCP 是可靠传输协议，如果本地没有收到任何数据包确认，说明对方根本没扣款，可以直接安全重试",
+        "如果本地显示请求包已经收到对端的 TCP ACK，说明对方应用程序已经处理完扣款，只是响应包丢了",
+        "只要改用 UDP 发送并设置更短的超时，就能准确区分远程节点崩溃还是网络丢包",
+        "发送方无法知道对端应用程序是否已收到或处理了扣款，甚至连发出的请求包和返回的响应包哪一个丢了都无法区分"
+      ],
+      "answer": 3,
+      "explain": "TCP ACK 只表示对端操作系统内核收到了字节流，对端应用可能在处理前崩溃，也可能处理完后在回响应前断网。在异步网络中，连接异常断开时发送方无法得知对方实际处理进度，确认必须依赖应用层明确回应或幂等重放。",
+      "section": "sec_distributed_tcp"
+    },
+    {
+      "q": "某在线集群在高并发高峰期频繁发生主节点被误判失联、触发切换，紧接着备用节点也迅速失联导致整个集群停摆的事故。事后排查发现节点硬件并没坏，最可能的诱因是什么？",
+      "options": [
+        "故障检测超时设得太短，把仅因高负载变慢的节点误判死亡并转移负载，引发级联雪崩",
+        "节点之间没有配置日历时钟的 NTP 同步，导致计算耗时出现负数",
+        "交换机启用了电路交换模式，导致突发流量无法建立连接",
+        "集群采用了安全属性优先而完全放弃了活性属性"
+      ],
+      "answer": 0,
+      "explain": "过短的超时容易在负载峰值期把暂时响应慢的健康节点宣告死亡。把它的工作和流量强行转给本就高负荷运行的其余节点，会拖慢更多节点并触发连环超时误判，最终演变成级联失效。",
+      "section": "sec_distributed_queueing"
+    },
+    {
+      "q": "互联网和数据中心网络大多选择分组交换而不是像固定电话网那样为每次连接静态分配独占带宽（电路交换），根本原因是什么？",
+      "options": [
+        "分组交换能从硬件层面保证绝对固定的端到端最大延迟上限",
+        "电路交换无法检测数据包损坏，也无法在网络层执行任何校验和",
+        "Web 请求和文件传输属于突发流量，动态共享链路能最大化利用率并压低单字节传输成本",
+        "分组交换完全不需要交换机排队，因此能避开所有网络拥塞"
+      ],
+      "answer": 2,
+      "explain": "突发流量带宽需求变化极大，用电路静态预留猜低了白慢、猜高了建链失败且空闲浪费带宽。分组交换让突发包动态争抢链路把硬件利用率拉满，延迟波动正是为此付出的成本权衡。",
+      "section": "can-we-not-simply-make-network-delays-predictable"
+    },
+    {
+      "q": "某工程师在分布式节点上写了一段计算 RPC 超时的代码：在发起请求前记录 t1 = System.currentTimeMillis()，收到响应时取 t2 = System.currentTimeMillis()，若 t2 - t1 > 5000 则判超时。这段代码存在什么隐患？",
+      "options": [
+        "Java 的 System.currentTimeMillis() 无法返回毫秒精度，误差高达几秒",
+        "它读取的是日历时钟，若期间发生 NTP 强制回拨或闰秒跳变，算出的耗时可能是负数或虚增",
+        "单机内存的石英晶振温度变化会让五秒内的测量误差超过一分钟",
+        "应该改用另一台 NTP 服务器的日历时钟读数减本地的 t1"
+      ],
+      "answer": 1,
+      "explain": "测持续时间（耗时、超时）必须使用只增不减的单调时钟（如 System.nanoTime() 或 CLOCK_MONOTONIC）。日历时钟受 NTP 重置和闰秒影响可能突然倒退或跳跃，不能用于测时间差；跨机相减更毫无意义。",
+      "section": "sec_distributed_monotonic_timeofday"
+    },
+    {
+      "q": "在多主复制的键值数据库中，客户端 A 在节点 1 写入 x = 1 并复制到节点 3，客户端 B 在节点 3 看到 x = 1 后将其递增写入 x = 2（如图 9-3）。即使两台机器的 NTP 同步偏差控制在极小的 3 毫秒以内，用“最后写入者胜（LWW）”依然可能丢掉 x = 2，为什么？",
+      "options": [
+        "因为节点 1 的物理时钟可能恰好比节点 3 快了 3 毫秒，导致因果在后的 x = 2 反而分到更小的时间戳",
+        "因为 LWW 规定遇到并发写入时必须随机挑选一个值保留",
+        "因为 NTP 强制单调时钟以 0.05% 速率向前跳跃，导致客户端 B 读到了未来值",
+        "因为节点 2 在收到复制到本地之前必须等待两台节点发生拜占庭故障"
+      ],
+      "answer": 0,
+      "explain": "只要物理时钟偏差大于两次因果关联写入之间的实际间隔（几毫秒内完全可能发生），后来者就可能拿到更小的墙上时间戳。按时间戳取大值的 LWW 会误判早前的 x = 1 更新，悄无声息抹掉递增结果。",
+      "section": "sec_distributed_lww"
+    },
+    {
+      "q": "Google Spanner 为了跨数据中心实现一致的快照隔离，在硬件上部署了 GPS 接收器和原子钟，还要在读写事务提交前刻意等待几毫秒（置信区间长度）。这短暂等待的真正目的是什么？",
+      "options": [
+        "等待所有节点的 GC 垃圾回收暂停全部结束，以免写入被阻塞",
+        "利用等待把网络包传输变成没有队列的同步电路交换",
+        "确保后续任何可能读到该事务结果的事务，其时钟置信区间都严格晚于本事务且完全不重叠",
+        "给 NTP 服务器留出足够的时间，以便把本地单调时钟调整 ±0.05%"
+      ],
+      "answer": 2,
+      "explain": "TrueTime 返回当前时间的误差边界 [earliest, latest]。提交前等过自己的不确定区间，能保证物理时间上已彻底跨出边界，任何因果在后的新事务拿到的 earliest 都必然大于前者的 latest，从而不用中心发号器就能确立因果顺序。",
+      "section": "sec_distributed_spanner"
+    },
+    {
+      "q": "某工作节点从分布式锁服务拿到 30 秒租约，处理每个请求前先检查本地单调时钟确认租约还剩 10 秒以上，随即执行写入。为什么这种方案在线上跑久了依然会出现双主写坏文件的问题？",
+      "options": [
+        "因为本地单调时钟跨机器不可比，会导致租约永远显示过期",
+        "因为存储服务端不支持 TCP 协议的校验和",
+        "因为锁服务不会限制租约只能发给一个节点",
+        "因为在检查租约有效与真正发出存储写入之间，进程可能因 GC 或虚拟机挂起暂停超过 10 秒，苏醒后租约已易主"
+      ],
+      "answer": 3,
+      "explain": "即使改用单调时钟消除了同步偏差，检查动作与写入动作之间也不是原子的。STW 垃圾回收、虚拟机实时迁移、换页缺页或高负载窃取时间，随时能让线程停顿十几秒以上，醒来时原持有者已沦为僵尸。",
+      "section": "sec_distributed_clocks_pauses"
+    },
+    {
+      "q": "针对上题中持有过期租约的“僵尸”进程，以及它在崩溃前发出的滞留网络延迟包，最可靠的工程防线是什么？",
+      "options": [
+        "给锁服务加上 STONITH 自动断电脚本，只要租约超时就立刻重启原节点的虚拟机",
+        "将租约有效期延长到 24 小时，使进程暂停的概率降到零",
+        "把代码用 Go 重写以彻底消灭所有操作系统进程暂停和网络延迟",
+        "让锁服务每次授锁返回严格递增的栅栏令牌，并由存储服务拒绝携带更小令牌的写入请求"
+      ],
+      "answer": 3,
+      "explain": "STONITH 拦不住已经发出却还在网络里排队的滞留写包，且自身有延时和互杀风险；只要是通用 OS 和异步网络就无法彻底消灭暂停与延迟。唯有由存储端直接校验递增栅栏令牌（或原子 CAS/条件写），才能同时挡住僵尸与延迟包。",
+      "section": "sec_distributed_fencing_tokens"
+    },
+    {
+      "q": "在一个由 5 个节点组成的集群中，其中节点 A 出现非对称网络故障（能收到所有人发的请求，但发出的回复全被丢包），于是其余 4 个节点投票认定 A 已死并选出新主。节点 A 自己觉得完全健康，它应该怎么应对？",
+      "options": [
+        "继续以主节点身份接受客户端写入，因为本地进程和磁盘完全正常",
+        "直接忽略其他节点的投票，向存储层发一个更高的栅栏令牌覆盖新主",
+        "服从法定人数（多数派）的裁决自动下台，节点无权单凭自身视角决定自己仍是合法领导者",
+        "启动拜占庭容错协议，把其他 4 个节点标记为叛徒"
+      ],
+      "answer": 2,
+      "explain": "在有网络分区或进程长暂停的环境里，节点自身无法确知外界如何看待自己。分布式系统同一时刻至多存在一个超过半数的多数派，因此节点生死与领导权必须由法定人数投票拍板，单个节点只能服从。",
+      "section": "sec_distributed_majority"
+    },
+    {
+      "q": "为什么企业内部数据中心的分布式数据库（如 PostgreSQL 集群、Kafka 或 Spanner）普遍不采用拜占庭容错（BFT）共识协议？",
+      "options": [
+        "BFT 协议开销极高且要求超 2/3 节点正常，同一组织控制的数据中心可用认证与隔离防护，且 BFT 防不住共性代码 bug",
+        "因为 BFT 协议只能用在完全同步的电话网络中，无法在以太网上运行",
+        "因为 BFT 协议无法保证安全属性，只能提供最终一致性",
+        "因为 BFT 要求所有节点先连接原子钟和 GPS 接收器"
+      ],
+      "answer": 0,
+      "explain": "BFT 协议复杂度和通信成本高昂，还需超过 2/3 正常节点才能容错。当所有节点受同一组织管控、部署同一套软件时，BFT 既不划算，也拦不住所有节点共有的软件缺陷或同一漏洞攻击，用 TLS 校验、认证和防火墙更务实。",
+      "section": "sec_distributed_byzantine"
+    },
+    {
+      "q": "下列哪项描述精确体现了分布式算法中“安全属性（Safety）”与“活性属性（Liveness）”的本质区别？",
+      "options": [
+        "安全性用于度量系统的吞吐量和响应时间，活性用于防止黑客入侵",
+        "安全性必须从头到尾在任何糟糕场景下无条件成立，一旦违反就无法挽回；活性指目标最终会达成，可附带网络恢复等条件",
+        "只要用随机测试就能证明安全性，而活性必须依赖硬件原子钟",
+        "最终一致性是典型的安全属性，线性一致性是典型的活性属性"
+      ],
+      "answer": 1,
+      "explain": "安全属性被破坏可在某一具体时刻指认且不可撤销（如发出重复令牌），因此部分同步模型下也要绝对死守，宁可暂不服务也不能给错结果；活性（如可用性、最终一致性）在任意时刻尚未发生仍不算出局，允许附加多数节点存活且网络终恢复的前提。",
+      "section": "sec_distributed_safety_liveness"
+    },
+    {
+      "q": "某团队已经用 TLA+ 为分布式共识协议跑通了模型检查器，接着还要引入类似 Jepsen 的故障注入或 FoundationDB 式的确定性模拟测试（DST）。为什么单靠模型检查还不够？",
+      "options": [
+        "因为 TLA+ 只能测试单线程单机程序，不支持消息传递",
+        "因为模型检查跑的是有界步数的简化协议规范，既抓不到超长执行里的 bug，也无法保证真实生产代码实现没偏离模型",
+        "因为模型检查无法发现任何不变量违反，只能测试系统延迟",
+        "因为模型检查必须依赖真实的物理机断电和拔网线才能运行"
+      ],
+      "answer": 1,
+      "explain": "模型检查面对无限状态空间只能缩减规模或限定消息步数，跑的也是抽象规范而非最终上线的代码。代码实现里的并发死锁、序列化 bug 或模型与代码演进脱节，需要靠直接锤炼真实代码的故障注入与可重放的 DST 补齐。",
+      "section": "model-checking-and-specification-languages"
+    },
+    {
+      "q": "相比基于真实集群的故障注入测试（如 Jepsen），确定性模拟测试（DST，如 FoundationDB 或 TigerBeetle）最突出的工程优势是什么？",
+      "options": [
+        "接管模拟时钟和全部非确定源后，能以超越真实时间流逝的速度探索边界状态，且对失败场景做到 100% 精确重放",
+        "无需测试真实生产代码，只用验证数学规范就够了",
+        "完全不需要编写任何代码修改，直接就能把所有跨机器物理断网全部转成电路交换",
+        "它能彻底消除数据库在运行时对磁盘持久化存储的所有需求"
+      ],
+      "answer": 0,
+      "explain": "在模拟环境里不用傻等 30 秒超时，模拟时钟可以瞬间跳进，高速扫过大量罕见时序；且由于网络、I/O 和调度全部确定可控，线上或测试偶然撞出的罕见并发 bug 只需用同一随机种子即可稳定复现排查。",
+      "section": "deterministic-simulation-testing"
+    },
+    {
+      "q": "在开发支持确定性模拟测试（DST）的数据库系统时，团队已经把所有网络通信、磁盘 I/O、系统时钟和随机数生成器换成了确定性模拟组件，运行同一测试种子却偶尔还是复现出不同结果。最可能漏掉了什么非确定源？",
+      "options": [
+        "操作系统内核尚未启用单调时钟接口",
+        "编程语言内置哈希表的迭代遍历顺序不固定，或内存分配失败与栈溢出等资源边界触及时机",
+        "没有给测试集群挂载真实的 GPS 接收器",
+        "未在测试环境启用硬实时操作系统（RTOS）的垃圾回收"
+      ],
+      "answer": 1,
+      "explain": "消除并发和模拟外部 I/O 后，语言内部仍可能藏着隐蔽非确定性，典型如 Go 等语言刻意随机化哈希表遍历顺序，以及何时耗尽内存触发分配失败或栈溢出。",
+      "section": "deterministic-simulation-testing"
+    }
+  ],
+  "flashcards": [
+    {
+      "front": "什么是“部分失效（Partial Failure）”？为什么它是分布式系统与单机最大的不同？",
+      "back": "系统一部分节点或链路以不可预知的方式坏掉，同时其余部分继续运行。它具有非确定性，甚至可能让人分不清操作究竟成功与否，打破了单机“要么全好、要么整机崩溃”的抽象。",
+      "section": "sec_distributed_partial_failure"
+    },
+    {
+      "front": "异步网络发请求后迟迟没收到响应，发送方能分辨是对方挂了还是包丢了吗？",
+      "back": "不能。请求丢包、请求排队延迟、节点宕机、进程长暂停、响应丢包、响应延迟，在发送方看来一模一样，唯一能确定的信息只是“还没收到回复”。",
+      "section": "sec_distributed_networks"
+    },
+    {
+      "front": "为什么说 TCP 的“可靠传输”仍不能保证请求已经被远程服务处理成功？",
+      "back": "TCP 只管数据包重传、排序和校验。TCP 收到 ACK 只说明对端内核收到了包，对端应用程序仍可能在处理前崩溃；连接出错断开时更无从知晓已处理多少，必须依赖应用层明确回复。",
+      "section": "sec_distributed_tcp"
+    },
+    {
+      "front": "把故障检测超时设得太短或太长，各自有什么代价？",
+      "back": "太长会让用户干等故障切换并看到大量报错；太短容易把仅因负载峰值变慢的健康节点误判死亡，引发操作重复执行和负载转嫁导致的级联失效。",
+      "section": "sec_distributed_queueing"
+    },
+    {
+      "front": "为什么异步分组网络延迟波动剧烈，不直接做成电话网那样固定有界延迟？",
+      "back": "电话网靠静态分配独占带宽的电路，用于突发流量（网页、文件）会造成严重带宽浪费或建链失败。分组交换动态争抢链路以榨干硬件利用率并降成本，排队和无界延迟是这一权衡的代价。",
+      "section": "can-we-not-simply-make-network-delays-predictable"
+    },
+    {
+      "front": "Phi 累积故障检测器（Akka/Cassandra）如何克服固定超时的缺陷？",
+      "back": "它不采用死板的固定超时阈值，而是持续测量历史响应时间及其抖动分布，随实际网络波动动态调整怀疑度，适应多租户云环境下的延迟变化。",
+      "section": "network-congestion-and-queueing"
+    },
+    {
+      "front": "日历时钟（Time-of-Day）和单调时钟（Monotonic）各应该用来做什么？",
+      "back": "日历时钟回答“现在几点”，受 NTP 强制回拨与闰秒影响可能倒跳，只用于记录事件时间点；单调时钟保证只往前走，专为测量持续时间与超时设计，但其绝对读数跨机不可比。",
+      "section": "sec_distributed_monotonic_timeofday"
+    },
+    {
+      "front": "列出现实中让本地时钟和 NTP 同步失准的四个常见原因。",
+      "back": "石英晶振温度漂移（如 200 ppm 每日可漂 17 秒）、防火墙阻断 NTP 长期无人发现、拥塞网络 RTT 限制同步精度（公网最佳约 35 毫秒）、闰秒引发跳变或虚拟机挂起停顿。",
+      "section": "sec_distributed_clock_accuracy"
+    },
+    {
+      "front": "为什么故障时钟比断网更隐蔽、更危险？",
+      "back": "网络配置错了通常立刻彻底不可用从而很快被修复；而时钟慢了或 NTP 断了，绝大多数功能看似正常运转，直到某天引发静默的数据覆盖丢失而不报任何错误。",
+      "section": "sec_distributed_clocks_relying"
+    },
+    {
+      "front": "为什么用客户端/节点日历时间戳配合“最后写入者胜（LWW）”会丢数据？",
+      "back": "只要两机时钟偏差哪怕只有几毫秒，因果在后的写入就可能拿到更小的时间戳而被节点丢弃；落后时钟在偏差期间内甚至无法覆盖快节点的数据，安全排序需靠逻辑时钟。",
+      "section": "sec_distributed_lww"
+    },
+    {
+      "front": "什么是时钟置信区间？Google Spanner 如何借助 TrueTime 解决全局快照排序？",
+      "back": "时钟置信区间 [earliest, latest] 标明了真实时间落入的范围。Spanner 用 GPS/原子钟把区间压在约 7 毫秒内，并在读写事务提交前等待一个区间长度，确保后续因果事务的时间区间与它绝不重叠。",
+      "section": "sec_distributed_spanner"
+    },
+    {
+      "front": "为什么程序里刚检查完“租约还剩 10 秒”，接下来执行操作仍可能不安全？",
+      "back": "因为进程随时可能遇到 STW 垃圾回收、虚拟机挂起/迁移、意外同步磁盘 I/O、内存换页抖动或 SIGSTOP 信号而暂停十几秒以上；恢复运行时它毫无察觉，但租约早已易主。",
+      "section": "sec_distributed_clocks_pauses"
+    },
+    {
+      "front": "什么叫“硬实时（Hard Real-Time）”系统？为什么普通服务器数据库不用它？",
+      "back": "在任何情况下都保证赶在截止时间前响应的系统（如汽车气囊和飞控），需 RTOS、禁用动态分配和最坏耗时验证，造价极高且反而降低系统整体吞吐，极不适合通用后端数据系统。",
+      "section": "sec_distributed_clocks_realtime"
+    },
+    {
+      "front": "如何用带 GC 的语言减轻垃圾回收暂停对高百分位延迟的伤害？",
+      "back": "除了选用 ZGC/Shenandoah 等低停顿收集器外，还可让运行时在 GC 前发预警，提前摘流再回收；或只回收短命对象，并在老年代满之前轮流切走流量做计划内滚动重启。",
+      "section": "sec_distributed_gc_impact"
+    },
+    {
+      "front": "为什么分布式系统中不能由单个节点自己决定自己是否存活或是否是领导者？",
+      "back": "一个只断了出站链路的节点或刚从长暂停醒来的节点都会坚信自己还活着。因此节点的生死和领导资格必须交由集群超过半数的法定人数投票决定，单节点必须服从多数派裁决。",
+      "section": "sec_distributed_majority"
+    },
+    {
+      "front": "什么是栅栏令牌（Fencing Token）？它如何彻底防住僵尸和延迟写请求？",
+      "back": "锁服务每次授锁时颁发的严格递增数字（如 ZooKeeper 的 zxid、etcd 修订号）。存储服务记住见过的最大令牌，新持有者写一次后，任何携带旧令牌的暂停僵尸或迟到网络包都会被直接拒收。",
+      "section": "sec_distributed_fencing_tokens"
+    },
+    {
+      "front": "在无主复制键值存储（如使用 LWW）里如何落实多副本的栅栏隔离？",
+      "back": "把写入者的栅栏令牌放在时间戳最高有效位上，这样新令牌生成的所有时间戳都恒大于旧令牌。即使僵尸写进了失联的少数副本，后续仲裁读与读修复也会以新时间戳覆盖它。",
+      "section": "fencing-with-multiple-replicas"
+    },
+    {
+      "front": "STONITH 断电机制相比栅栏令牌有什么固有短板？",
+      "back": "STONITH 拦不住节点断电或崩溃前早已发出、却在网络里滞留多时的写请求，而且发现僵尸并断电的耗时往往来不及阻止损坏，甚至可能引发节点互杀。",
+      "section": "sec_distributed_fencing_tokens"
+    },
+    {
+      "front": "什么是拜占庭故障和拜占庭容错（BFT）？什么场景真的需要它？",
+      "back": "拜占庭故障指节点会撒谎、伪造或发送互相矛盾的消息；BFT 协议能在这类恶意环境达成一致（需超 2/3 节点正常），适合航天抗辐射与无中心权威的区块链，而不适合可信任内部数据中心。",
+      "section": "sec_distributed_byzantine"
+    },
+    {
+      "front": "对现实分布式系统建模，最实用的是哪组时序模型与节点失效模型？",
+      "back": "“部分同步模型 + 崩溃恢复故障”：允许大多数时候延迟有限但偶尔出现任意大延迟或暂停，允许节点崩溃携持久化盘数据重启（丢失内存状态）。",
+      "section": "sec_distributed_system_model"
+    },
+    {
+      "front": "什么是灰色失效（Gray Failure / 跛行节点）？为什么它比直接崩溃更棘手？",
+      "back": "节点没有彻底挂掉，还能通过基本健康检查，但千兆网卡跌速到 1 Kb/s、频繁满 GC 或局部后台线程死锁导致干不了正事。它既不触发明确断连又难触发超时切换，极其隐蔽地拖垮服务。",
+      "section": "sec_distributed_system_model"
+    },
+    {
+      "front": "怎么严格区分分布式算法的安全性（Safety）与活性（Liveness）？",
+      "back": "安全性指“坏事绝不发生”，违反瞬间即可指认且不可撤销，因此必须在任何故障场景无条件守住；活性指“好事最终发生”（如可用性、最终一致性），可附加多数存活且网络恢复等前提条件。",
+      "section": "sec_distributed_safety_liveness"
+    },
+    {
+      "front": "模型检查（TLA+）和故障注入（Jepsen）各自的强项和盲区是什么？",
+      "back": "模型检查穷举规范状态极擅抓协议级逻辑缺陷，但不测实际代码且受限于状态爆炸；故障注入直接拿真环境开刀（kill、umount、断网），却难控制并精确重现毫秒级并发时序。",
+      "section": "sec_fault_injection"
+    },
+    {
+      "front": "确定性模拟测试（DST）如何做到高速发现并 100% 重放并发 bug？",
+      "back": "通过应用层抽象（Flow、TigerBeetle）、确定性运行时（madsim）或定制虚拟机监控器（Antithesis），把时钟、网络和 I/O 全换为确定性模拟，不用傻等真实超时并可凭随机种子精确重演任何故障。",
+      "section": "deterministic-simulation-testing"
+    }
+  ],
+  "systems": [
+    { "name": "HBase", "role": "借助进程崩溃通知脚本加速故障接管，也曾出现过租约缺栅栏隔离导致损坏数据的真实缺陷" },
+    { "name": "Akka / Apache Cassandra", "role": "采用 Phi 累积故障检测器自适应调整超时；Cassandra 与 ScyllaDB 默认用客户端时钟配合 LWW 存在丢写风险" },
+    { "name": "Google Spanner (TrueTime)", "role": "用数据中心 GPS 与原子钟把时钟误差控制在约 7 毫秒内，提交前等待置信区间实现全球一致快照" },
+    { "name": "Amazon ClockBound / YugabyteDB", "role": "在云端虚拟机上向数据库暴露本地时钟置信区间，辅助实现分布式一致快照" },
+    { "name": "Google Chubby / ZooKeeper / etcd / Hazelcast", "role": "基于共识的锁与协调服务，分别提供序列器、zxid/cversion、修订号及 FencedLock 作为递增栅栏令牌" },
+    { "name": "Amazon S3 / Azure Blob Storage / GCS", "role": "在对象存储层提供条件写入、条件标头与请求前置条件（CAS），充当直接隔离并发覆写的栅栏" },
+    { "name": "Apache Kafka", "role": "在分区领导者切换中使用等价于栅栏令牌的纪元编号（epoch number），也使用 TLA+ 等形式化规范验证协议" },
+    { "name": "TLA+ / Gallina / FizzBee", "role": "用于编写和验证分布式算法规范的语言与模型检查工具，曾发现视图戳复制描述歧义及 CockroachDB/TiDB 缺陷" },
+    { "name": "Netflix Chaos Monkey / Jepsen", "role": "分别代表生产环境混沌工程实践与集成了多系统预置故障注入器的分布式一致性测试框架" },
+    { "name": "FoundationDB / TigerBeetle", "role": "在应用程序层原生围绕确定性模拟测试（DST）构建的先驱数据库（基于 Flow 库或单事件循环状态机）" },
+    { "name": "FrostDB / madsim (Tokio)", "role": "分别在 Go 与 Rust 异步运行时层把 goroutine 或网络存储库替换成单线程确定性实现的测试工具" },
+    { "name": "Antithesis", "role": "通过定制虚拟机监控器把时钟、网络和存储全替换为确定性响应，在机器层为任意容器集群提供 DST 与执行分叉" },
+    { "name": "JVM (ZGC / Shenandoah) / Go / Rust / Swift", "role": "分别代表用低停顿收集器压低 STW 暂停，或用编译器生命周期检查与引用计数彻底消灭 GC 暂停的语言运行时" }
+  ],
+  "demoIdeas": [
+    {
+      "title": "异步网络请求黑盒模拟器",
+      "section": "sec_distributed_networks",
+      "description": "让读者发出写请求并自由触发六种故障（请求丢包、排队慢、对端崩溃、对端 GC 暂停、响应丢包、响应排队），左侧始终呈现发送方视角“等待中 → 超时”，直观感受发送方在信息黑盒下根本分不清究竟哪一步出了错。"
+    },
+    {
+      "title": "进程暂停与栅栏令牌攻防实验室",
+      "section": "sec_distributed_fencing_tokens",
+      "description": "展示客户端 1 拿到租约后在写之前被拖进 15 秒 GC 暂停或发出的包滞留在交换机队列，客户端 2 接手写入，随后客户端 1 苏醒写回。可一键切换“无令牌保护（文件损坏）”与“开启递增栅栏令牌（33 被 34 拒收）”，对比 STONITH 为何挡不住滞留包。"
+    },
+    {
+      "title": "时钟漂移下的 LWW 丢写 vs TrueTime 等待时间轴",
+      "section": "sec_distributed_spanner",
+      "description": "在多节点时间轴上滑动调整两机时钟偏差（哪怕只有 3 毫秒）与网络延迟，观察后发生的因果递增如何被 LWW 静默覆盖；再切换到 TrueTime 模式，调整置信区间大小，看提交前等待窗口如何彻底拉开两个区间消除顺序歧义。"
+    }
+  ]
+}

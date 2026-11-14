@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#f6f7f9" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#121417" media="(prefers-color-scheme: dark)">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="DDIA 学习版">
+<script>try{document.querySelector('meta[name="color-scheme"]').content=localStorage.getItem("color-scheme")??"light dark"}catch(e){}</script>
+<title>DDIA 互动学习版</title>
+<link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+  <a class="brand" href="#/"><span class="brand-mark">DDIA</span><span class="brand-text">互动学习版</span></a>
+  <nav class="topnav" aria-label="主导航">
+    <a href="#/" data-nav="home">全书</a>
+    <a href="#/graph" data-nav="graph">知识图谱</a>
+    <a href="#/concepts" data-nav="concepts">概念</a>
+    <a href="#/compare" data-nav="compare">对比表</a>
+    <a href="#/lab" data-nav="lab">演示</a>
+    <a href="#/review" data-nav="review">复习</a>
+  </nav>
+  <div class="search">
+    <input id="q" type="search" placeholder="搜索概念、小节…  /" autocomplete="off" aria-label="搜索">
+    <div id="qres" class="qres" hidden></div>
+  </div>
+  <button id="install-app" class="btn small" type="button" hidden>安装应用</button>
+  <span id="install-status" class="sr-only" role="status"></span>
+  <button id="theme" class="icon-btn" type="button" aria-label="切换明暗主题">
+    <span class="t-light" aria-hidden="true">☾</span><span class="t-dark" aria-hidden="true">☀</span>
+  </button>
+</header>
+<main id="app" tabindex="-1"></main>
+<div id="pop" class="pop" popover="manual" role="dialog" aria-label="概念卡片"></div>
+<dialog id="lightbox" closedby="any" aria-label="插图">
+  <form method="dialog"><button class="lb-close" aria-label="关闭">×</button></form>
+  <img id="lb-img" alt="">
+  <p id="lb-cap"></p>
+</dialog>
+<script src="vendor/d3.min.js"></script>
+<script src="data.js"></script>
+<script src="demos.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

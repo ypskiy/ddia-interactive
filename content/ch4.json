@@ -1,0 +1,1232 @@
+{
+  "id": "ch4",
+  "num": 4,
+  "part": "I",
+  "title": "存储与检索",
+  "titleEn": "Storage and Retrieval",
+  "tagline": "拆解引擎底层数据结构，搞懂读写权衡与索引选型",
+  "coreQuestions": [
+    "同样是有序键值索引，LSM 树和 B 树在读写性能、写放大与磁盘空间上分别做了什么取舍？",
+    "为什么列式存储结合列压缩与向量化执行，能让大表分析查询远远快于传统面向行引擎？",
+    "全内存存储省掉的究竟是不是磁盘读取，它又带来了哪些持久性与数据模型收益？",
+    "单键范围查询不够用时，数据库如何支撑地理位置、全文关键词与高维语义向量的多维检索？"
+  ],
+  "summary": "本章从最简单的追加日志出发，拆解存储引擎如何存与取。OLTP 引擎分为两大流派：日志结构引擎（SSTable 与 LSM 树）将写转为顺序刷盘、后台归并压实并配以布隆过滤器；B 树切分固定页就地覆写并靠预写日志防崩溃，点查与范围扫稳定，但随机写代价高。接着探讨二级索引策略与内存数据库。后半章转向分析负载，剖析云数仓存算分离、列式存储、位图压缩与向量化执行，最后介绍空间、全文与高维向量索引。",
+  "takeaways": [
+    "索引是从主数据派生的额外结构，能显著加速读查询，但每次写入都必须更新索引，选型的核心是用可控写代价换最大读收益。",
+    "LSM 树把随机插入吸收到内存表后再顺序刷为不可变 SSTable，凭顺序写和较低写放大扛住高写吞吐，但范围扫描需归并多段且压实会抢占带宽。",
+    "B 树以固定大小页就地覆写维持 O(log n) 平衡深度，靠预写式日志（WAL）和 fsync 防止拆分页或半页撕裂损坏树结构，点查稳定、范围扫高效。",
+    "布隆过滤器通过位数组用极快 CPU 位运算排除肯定不含目标键的段，假阳性只需多查一次稀疏索引确认，绝不影响读取正确性。",
+    "内存数据库更快并非因为免于读盘（OS 缓存也能把热块留在内存），而是省掉了把内存数据结构编码成可写盘格式的开销。",
+    "分析型数仓查询常扫宽表的极少数列，列式存储把同列值聚在一起读并借助同质重复极致压缩，再靠 JIT 查询编译或向量化批处理榨干 CPU。",
+    "单键有序索引无法同时约束多个独立维度：地理坐标需 R 树等多维空间索引，全文靠词项倒排索引，语义搜索则靠 IVF 和 HNSW 等近似向量索引。"
+  ],
+  "sections": [
+    {
+      "id": "sec_storage_oltp",
+      "gist": "追加日志写快但读会退化为全文件扫描，索引以额外空间和写开销换取快速读取。",
+      "points": [
+        "用两个 Bash 函数实现的最小键值库证明了仅追加日志写极快，但查找每次都要 O(n) 全扫。",
+        "数据库内部用的日志是仅追加的二进制记录序列，真实现还要处理并发控制、空间回收与崩溃恢复。",
+        "索引可随时增删而不改主数据，但每次写入都需同步更新，数据库因此要求工程师按查询模式手动挑选。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_storage_log_structured",
+      "gist": "内存哈希表配追加日志能直接寻道点查，但受限于内存容量、重启重建与范围查询。",
+      "points": [
+        "哈希索引把每个键最新值的字节偏移量留在内存，写时追加日志并更新表，命中 OS 缓存可免磁盘 I/O。",
+        "不回收旧日志会耗尽磁盘，且哈希映射不持久化导致重启时需全盘扫描重建。",
+        "磁盘哈希表因随机 I/O、扩容和冲突处理难做快，且哈希索引无法高效扫描一段连续键范围。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "the-sstable-file-format",
+      "gist": "SSTable 按键有序且每键唯一，切分可压缩数据块后只需在内存保留稀疏索引。",
+      "points": [
+        "排序字符串表保证键值按键排序且每键只出现一次，天然支持按范围顺序扫描。",
+        "把文件切成几 KB 的块后只需为每块首键建稀疏索引，大幅降低内存索引体积。",
+        "查不在稀疏索引里的键时，跳到前一个边界键的偏移量顺序扫几 KB 即可，且各块可单独压缩。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "constructing-and-merging-sstables",
+      "gist": "写入进 WAL 与内存表，刷盘成 SSTable 后经后台压实与墓碑删除。",
+      "points": [
+        "写入先加进红黑树或跳表等有序内存表，满几 MB 后顺序写成磁盘上不可变的 SSTable 段。",
+        "内存表写入同时追加到独立无序日志防崩溃丢数据，落盘完成后旧日志部分即可安全丢弃。",
+        "读按新到旧依次检查内存表和各段；删键靠追加墓碑记录，后台以低内存归并排序合并旧段。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "bloom-filters",
+      "gist": "布隆过滤器用位数组快速排除肯定不存在的键，假阳性仅多查一次段而不损正确性。",
+      "points": [
+        "查询不存在的键或冷键时要查遍所有 SSTable，布隆过滤器用几步 CPU 位运算先筛掉绝不含该键的段。",
+        "只要哈希映射出的任一位为 0 就一定不存在；全为 1 时可能存在，但也可能是其他键凑巧置 1 的假阳性。",
+        "每键分配 10 位约有 1% 假阳性，再增 5 位假阳性降一个数量级，遇假阳性去查稀疏索引即可兜底。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_storage_lsm_compaction",
+      "gist": "LSM 压实分按大小分层与分级两种策略，前者扛高写入，后者省空间且更利于读。",
+      "points": [
+        "按大小分层压实把小段逐层并入更大段，能扛住高写吞吐，但旧段体积巨大且合并需大量临时空间。",
+        "分级压实把键范围切到较小的分段并分层管理，压实更增量、占盘少，且读取需检查的段更少。",
+        "旁注说明 SQLite、RocksDB、DuckDB 等嵌入式存储引擎与应用同进程运行，适合单机及彼此隔离的多租户。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_storage_b_trees",
+      "gist": "B 树以固定大小页就地覆写，靠页拆分保持平衡，三四层即可索引数百 TB。",
+      "points": [
+        "传统页大小 4 KiB（Postgres 8 KiB，MySQL 16 KiB），页间靠页号相互引用构成平衡树。",
+        "分支因子通常达几百，n 个键深度恒为 O(log n)；4 层、4 KiB 页、分支因子 500 最多可存 250 TB。",
+        "更新直接覆写叶页；插入满页时一分为二并把新边界键更新到父页，必要时一路拆到长出新根。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_storage_btree_wal",
+      "gist": "防崩溃致孤儿页或页撕裂，B 树改页前须先写 WAL 并 fsync。",
+      "points": [
+        "拆分页需同时改写多个页，中途崩溃会留下无父页引用的孤儿页，硬件非原子写整页还会产生页撕裂。",
+        "每项修改必须先写进只追加的预写式日志并 fsync 落盘，再改内存缓冲的树页，重启靠 WAL 恢复一致。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "b-tree-variants",
+      "gist": "B 树有写时复制、键缩写、叶页顺序布局与兄弟指针等变体以提升并发与扫描。",
+      "points": [
+        "LMDB 等用写时复制代替就地覆写和 WAL，新页写往新位置并重建父页版本，顺带支撑快照隔离。",
+        "内部页存键缩写可增大分支因子压低树高；叶页互连兄弟指针则让范围扫描无需频频跳回父页。"
+      ],
+      "importance": 1
+    },
+    {
+      "id": "sec_storage_btree_lsm_comparison",
+      "gist": "经验上 LSM 偏写、B 树偏读，但基准结论对负载极敏感，已有引擎融合两者长处。",
+      "points": [
+        "基准测试结果高度依赖键值大小、点查与范围查比例及覆盖频率，必须用自身真实负载实测。",
+        "两者并非非此即彼，已有引擎通过维护多棵 B 树再按 LSM 风格合并来兼取优势。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "read-performance",
+      "gist": "B 树点查和范围查都稳定，LSM 范围扫描代价更高且压实滞后时会触发背压。",
+      "points": [
+        "B 树每层读一页且天然有序；LSM 范围扫描用不上布隆过滤器，必须并行扫描并合并所有段。",
+        "持续高写入导致压实赶不上时，LSM 会在内存表写满后施加背压暂停所有读写，引发延迟尖峰。",
+        "现代 NVMe SSD 可并行服务大量独立读请求，两种引擎都需精心设计才能跑满并发读吞吐。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sidebar_sequential",
+      "gist": "LSM 顺序写快过 B 树随机写，SSD 上也能减轻 GC 与闪存磨损。",
+      "points": [
+        "B 树分散覆写产生大量小块随机写；LSM 刷内存表和压实一次写出整个段，属于大块顺序写。",
+        "HDD 随机写受机械寻道和盘片旋转拖累；SSD 虽无磁头，但闪存按 4 KiB 页读写却必须按 512 KiB 块擦除。",
+        "随机写让闪存块混杂有效页与无效页，擦除前触发垃圾回收搬运有效页，占用写入带宽并加速闪存老化。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "write-amplification",
+      "gist": "一次应用写会触发多次盘写，LSM 因免写整页且可压缩数据块通常写放大更低。",
+      "points": [
+        "写放大指实际落盘字节数与仅写追加日志字节数的比值，高写放大会直接挤占写入吞吐上限和 SSD 寿命。",
+        "B 树写 WAL 与整页至少两次；LSM 写日志、刷段和多次压实也会放大，大值做键值分离可缓解压实开销。",
+        "对空 LSM 树做短时间压测会高估性能，因为数据量增大后压实才会和前台新写入争抢磁盘带宽。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "disk-space-usage",
+      "gist": "B 树易碎片化且难做快照，LSM 更紧凑利快照但彻底删数据需等墓碑穿遍各层。",
+      "points": [
+        "B 树删键留下夹在文件中间的空闲页，难以归还操作系统，需 PostgreSQL vacuum 类后台进程整理。",
+        "LSM 无留空页且数据块更易压缩（分级压实尤省空间），但按法规彻底删数据需等墓碑穿过全部层级。",
+        "段文件不可变让 LSM 只需刷盘内存表并记下现有段列表即可生成零拷贝时间点快照。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_storage_index_multicolumn",
+      "gist": "二级索引可将非唯一键映射到行列表或拼行 ID，B 树与 LSM 均适用。",
+      "points": [
+        "按主键以外的列查询时需在对应列建二级索引，同一索引键下通常对应多行、多文档或多顶点。",
+        "既可以把索引值存成匹配行标识符列表，也可以把行标识符附在每个索引项后让复合键唯一。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_storage_index_heap",
+      "gist": "索引值可直存整行（聚簇）、存主键或堆文件指针（引用），或折中存部分列（覆盖）。",
+      "points": [
+        "InnoDB 主键是直接存放整行的聚簇索引，二级索引存主键；Postgres 则由所有索引指向无序堆文件。",
+        "覆盖索引额外复制表的一部分列进索引，让部分查询免回表但增加存储占用并拖慢写入。",
+        "堆文件就地更新遇新值变大时需搬往新位置，要么同步改所有索引指针，要么在旧处留转发指针。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_storage_inmemory",
+      "gist": "内存数据库更快是因为省去了内存结构写盘编码开销，而非仅仅省掉磁盘读取。",
+      "points": [
+        "Memcached 只做易失缓存；持久化内存库靠追加日志、快照、副本或电池 RAM 保数据，全内存服务读。",
+        "内存充足时磁盘引擎也可借 OS 页缓存不读盘，内存库真正优势是省去磁盘格式编码、解码与序列化开销。",
+        "全内存让 Redis 能提供优先队列、集合等很难用磁盘索引高效实现的丰富数据结构。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_storage_analytics",
+      "gist": "数仓同用 SQL 但专为扫行聚合优化，HTAP 也多拆成独立双引擎。",
+      "points": [
+        "数仓支持下钻与切片切块等探索分析，扫描海量行只取少数列，与 OLTP 小范围高频读写截然不同。",
+        "SQL Server、SAP HANA、SingleStore 等 HTAP 产品内部日益分化为两套独立存储与执行引擎共用一个 SQL 接口。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_cloud_data_warehouses",
+      "gist": "云数仓靠对象存储实现存算分离，开源生态拆分为查询、存储、表格式与目录四层。",
+      "points": [
+        "BigQuery、Redshift、Snowflake 将计算与对象存储解耦，使存储容量和查询算力可按需独立扩缩容。",
+        "开源数据湖把 Hive 单体拆解为查询引擎（Trino/Spark/DataFusion）与列存储格式（Parquet/ORC/Lance）。",
+        "Iceberg/Delta 等表格式在不可变文件上提供行删改、模式、时间旅行与事务，Polaris 等目录负责治理与元信息。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_storage_column",
+      "gist": "列式存储将同列值挨着存，宽表分析只读用到的少数列，大幅砍掉磁盘与网络 I/O。",
+      "points": [
+        "事实表常超百列而分析查询只访四五列，面向行存储要把整行所有属性读入并解析后再抛弃不用字段。",
+        "各列须按完全相同的行序排列，并按几千到几百万行切成块（常对齐时间范围）以便按块裁剪和重建行。",
+        "Snowflake、DuckDB、Druid、Parquet、Arrow 及 InfluxDB IOx 均用列存；Parquet 还用条带化支持嵌套文档。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_storage_column_compression",
+      "gist": "同列重复值多，用位图加游程编码可极致压缩，并直接靠按位与或加速过滤。",
+      "points": [
+        "一列不同取值常远少于行数，可拆为每取值一张位图并配合游程编码或 Roaring 位图自适应切换极简表示。",
+        "IN 和跨列 AND 筛选直接对相应位图做按位或与按位与，因为所有列共享同一套行序位置。",
+        "不要将列式存储与 Bigtable/HBase 的宽列模型混淆，宽列物理上依然把同一行的列存放在一起。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sort-order-in-column-storage",
+      "gist": "列存必须按整行共同排序，排序键兼作范围索引并把重复值聚拢成游程压缩红利。",
+      "points": [
+        "绝对不能各列独立排序，否则无法用下标对应关系还原同一行；排序列常按最频繁过滤的时间等条件挑选。",
+        "按第一、第二排序键排序后，主排序列会出现长串连续相同值，游程编码可把几十亿行的一列压到几 KB。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "writing-to-column-oriented-storage",
+      "gist": "列存插单行需重写后续全部压缩列，故借 LSM 思路先写内存行存再批量归并。",
+      "points": [
+        "往有序压缩列中间插单行极其昂贵，只适合批量导入场景，靠攒批均摊重写列文件的开销。",
+        "Snowflake、Vertica、Druid 等让新写入先入有序内存行存，满后批量合并为新不可变列文件（适配对象存储）。",
+        "查询执行时对用户透明地把磁盘列文件结果与内存近期修改合并，做到写入后立即可查。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_storage_vectorized",
+      "gist": "分析引擎靠 JIT 查询编译或按批向量化处理取代逐行解释，直接在压缩数据上算。",
+      "points": [
+        "查询编译（如基于 LLVM）把 SQL 编译成紧密机器码循环逐行过滤；向量化处理靠预定义算子按批扫列。",
+        "两者都追求顺序访存减少缓存未命中、压缩内层循环防分支预测失败、用 SIMD 并行且直接算在压缩位图上。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_storage_materialized_views",
+      "gist": "物化视图落盘缓存查询结果，多维数据集按维度预聚合作加速，但牺牲了灵活度。",
+      "points": [
+        "虚拟视图只做查询快捷展开，物化视图则实际写盘并随底层表更新（也可交给 Materialize 等专用系统）。",
+        "OLAP 多维数据集预存各维度组合下的 SUM/COUNT 网格，汇总查询瞬间返回但无法脱离预定维度切片。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_storage_multidimensional",
+      "gist": "联合索引受制于前缀顺序，同时约束经纬度或温度日期范围需用 R 树等多维索引。",
+      "points": [
+        "联合索引按定义列顺序拼接键（如姓、名），无法绕过第一列查第二列，也无法同时收缩二维矩形区域。",
+        "多维检索可用空间填充曲线折成一维走 B 树，或用 R 树、Bkd 树（如 PostGIS）以及规则多边形网格。",
+        "除了用于地图定位，也适用于（红，绿，蓝）配色区间和（日期，温度）等多维指标范围搜索。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_storage_full_text",
+      "gist": "全文检索将词项映射到文档列表成倒排索引，靠压缩位图按位与匹配并支持模糊查。",
+      "points": [
+        "把每个词项视为独立维度，倒排索引以词项为键映射文档 ID 列表或稀疏位图，多词查询等价位图按位与。",
+        "Lucene 用类似 SSTable 的不可变段在后台合并词项索引；PostgreSQL 的 GIN 索引也基于倒排列表。",
+        "n-gram 索引支持任意子串和正则但索引膨胀明显；莱文斯坦自动机可高效找出指定编辑距离内的拼写容错词。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "id92",
+      "gist": "嵌入模型将内容转为高维语义向量，靠平面、IVF 或分层图 HNSW 索引搜近邻。",
+      "points": [
+        "嵌入向量是代表多维语义空间的千维浮点数，用余弦相似度或欧氏距离衡量接近程度，正走向多模态。",
+        "注意区分向量嵌入（语义坐标）与向量化处理（成批 CPU 位运算），两者同名但毫无关系。",
+        "R 树在高维失效：平面索引精确但慢；IVF 聚类质心探多区、HNSW 沿分层稀疏图逐层下沉均换取近似高速。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "summary",
+      "gist": "引擎按 OLTP 与 OLAP 分化，看懂日志、页、列存与多维索引才好选型。",
+      "points": [
+        "OLTP 存储分日志结构（高写吞吐、不可变段）和就地更新（B 树固定页、读响应稳）两大路线。",
+        "OLAP 存储通过压缩列式布局压低磁盘 I/O，再配合即时编译或向量化执行把扫描 CPU 开销降到最低。",
+        "空间 R 树、全文倒排索引与近似向量索引补齐了单键索引无法应对的多条件与语义相似度检索。"
+      ],
+      "importance": 3
+    }
+  ],
+  "concepts": [
+    {
+      "id": "log",
+      "name": "日志",
+      "en": "Log",
+      "aliases": ["仅追加日志"],
+      "def": "磁盘上仅追加的记录序列，是许多数据库存储引擎内部持久化和恢复的基础结构。",
+      "detail": "区别于给人阅读的文本应用日志，这里的日志指数据库内部专用的二进制追加文件。由于磁盘末尾追加通常是极快的写操作，日志文件常被直接用作写入路径、内存表容灾恢复和 B 树崩溃保护的核心组件，真实引擎还会在此基础上处理并发、空间回收与半条受损记录。",
+      "section": "sec_storage_oltp",
+      "importance": 3,
+      "systems": ["RocksDB", "PostgreSQL", "MySQL"]
+    },
+    {
+      "id": "index",
+      "name": "索引",
+      "en": "Index",
+      "aliases": [],
+      "def": "从主数据派生的额外数据结构，按特定方式组织数据以加速特定查询但会拖慢写入。",
+      "detail": "任何索引都可以随时添加或删除而不改变原始数据内容，但它需要占用额外磁盘空间，且每次写数据时必须同步维护索引。因为单纯往日志末尾追加的写入几乎无法被超越，数据库一般不会默认索引所有字段，而是交由开发者按实际查询模式权衡选择。",
+      "section": "sec_storage_oltp",
+      "importance": 3,
+      "systems": ["PostgreSQL", "MySQL", "RocksDB"]
+    },
+    {
+      "id": "log-structured-storage",
+      "name": "日志结构存储",
+      "en": "Log-Structured Storage",
+      "aliases": ["日志结构引擎"],
+      "def": "只允许向文件追加新记录和后台合并淘汰旧文件，从不就地覆写已有文件的存储引擎设计流派。",
+      "detail": "起点是配合内存哈希索引的纯追加文件，成熟形态则发展为内存表加不可变 SSTable 段文件的 LSM 树。由于把随机修改转化成了大块顺序写入，这类引擎在写入吞吐上往往领先就地更新的 B 树，且不可变段非常适合对接对象存储和做零拷贝快照。",
+      "section": "sec_storage_log_structured",
+      "importance": 3,
+      "systems": ["RocksDB", "Cassandra", "ScyllaDB", "HBase", "Lucene"]
+    },
+    {
+      "id": "hash-index",
+      "name": "哈希索引",
+      "en": "Hash Index",
+      "aliases": ["内存哈希索引"],
+      "def": "在内存中维护从每个键到追加日志文件最新值字节偏移量的哈希映射。",
+      "detail": "写入时先向日志末尾追加新纪录再更新哈希表指针，读取时查表直接寻道过去读取，命中文件系统页缓存时甚至无需磁盘 I/O。它点查极快，但受制于所有键必须放得进内存、重启需要全盘扫描重建、旧日志不回收会写满以及无法高效做范围扫描四大短板。",
+      "section": "sec_storage_log_structured",
+      "importance": 2,
+      "systems": []
+    },
+    {
+      "id": "sstable",
+      "name": "排序字符串表",
+      "en": "Sorted String Table (SSTable)",
+      "aliases": ["SSTable"],
+      "def": "保证键值对按键严格排序且每个键在文件内只出现一次的不可变段文件格式。",
+      "detail": "相比无序追加日志，SSTable 切分成数 KB 可压缩的数据块，只需在内存中保留每个块首键偏移量的稀疏索引即可定位任意键并支持高效范围查询。该术语源自 Google Bigtable 论文，是现代 LSM 引擎磁盘存储层的核心载体。",
+      "section": "the-sstable-file-format",
+      "importance": 3,
+      "systems": ["RocksDB", "Cassandra", "HBase", "Bigtable"]
+    },
+    {
+      "id": "sparse-index",
+      "name": "稀疏索引",
+      "en": "Sparse Index",
+      "aliases": [],
+      "def": "只收录数据文件中部分代表性键（如每个有序块的首键）及其偏移量的轻量索引。",
+      "detail": "得益于 SSTable 的按键有序性，内存或文件索引区不需要保存全量键，只需记下每几 KB 数据块的第一个键。查找未收录键时，只需跳转到紧邻前驱块偏移量往后扫描几 KB 即可确认是否存在，显著节省内存占用。",
+      "section": "the-sstable-file-format",
+      "importance": 2,
+      "systems": ["RocksDB", "Cassandra", "HBase"]
+    },
+    {
+      "id": "memtable",
+      "name": "内存表",
+      "en": "Memtable",
+      "aliases": ["memtable"],
+      "def": "LSM 引擎中接收新写入、按任意顺序插入键并保持按键有序的内存数据结构。",
+      "detail": "通常由红黑树、跳表或字典树实现，同时配有一份磁盘追加日志防止崩溃丢失。当内存表累计超过几 MB 阈值时，引擎切出新内存表接管后续写入，同时把旧内存表直接按序刷成不可变的 SSTable 段文件并释放对应旧日志。",
+      "section": "constructing-and-merging-sstables",
+      "importance": 3,
+      "systems": ["RocksDB", "Cassandra", "HBase", "Bigtable"]
+    },
+    {
+      "id": "compaction",
+      "name": "压实与合并",
+      "en": "Compaction",
+      "aliases": ["压实", "合并"],
+      "def": "在后台将多个有序段文件按归并排序合并成新段，同时丢弃被覆盖的旧值和已删除键的过程。",
+      "detail": "因为每个 SSTable 本身已按键排序，后台线程只需并行读取各输入段的首键逐个比较输出，占用极少内存即可完成去重瘦身。压实期间旧段照常提供读取服务，完成后原子切换再删旧段，是 LSM 回收空间并控制段数量的关键机制。",
+      "section": "constructing-and-merging-sstables",
+      "importance": 3,
+      "systems": ["RocksDB", "Cassandra", "ScyllaDB", "HBase"]
+    },
+    {
+      "id": "tombstone",
+      "name": "墓碑",
+      "en": "Tombstone",
+      "aliases": ["删除标记"],
+      "def": "由于不可变文件不能原地擦除，LSM 树用来标记某个键已被删除的特殊追加记录。",
+      "detail": "删除键时向当前写入路径追加一条墓碑记录，读取看到墓碑就知道该键已不存在。合并压实遇到墓碑时会丢弃该键此前所有旧版本，但墓碑自身要一直保留到参与最底层最旧段的合并后才能安全移除，这也导致物理删除真正落地可能滞后很久。",
+      "section": "constructing-and-merging-sstables",
+      "importance": 2,
+      "systems": ["RocksDB", "Cassandra", "HBase"]
+    },
+    {
+      "id": "lsm-tree",
+      "name": "LSM 树",
+      "en": "Log-Structured Merge-Tree",
+      "aliases": ["日志结构合并树", "LSM"],
+      "def": "结合内存有序表、追加容灾日志与后台合并不可变 SSTable 的日志结构存储引擎架构。",
+      "detail": "1996 年正式提出，受 Bigtable 普及并广泛应用于 RocksDB、Cassandra、HBase 和 SlateDB 等。它把随机更新转为大块顺序刷盘，通常拥有更低写放大和更高写吞吐，代价是读取需逐段检查（靠布隆过滤器缓解）、范围查较贵且高负载压实易引发背压延迟尖峰。",
+      "section": "constructing-and-merging-sstables",
+      "importance": 3,
+      "systems": ["RocksDB", "Cassandra", "ScyllaDB", "HBase", "SlateDB"]
+    },
+    {
+      "id": "bloom-filter",
+      "name": "布隆过滤器",
+      "en": "Bloom Filter",
+      "aliases": [],
+      "def": "一种占用极小空间的概率型位数组数据结构，用于快速判断集合中是否肯定不含某个键。",
+      "detail": "建 SSTable 时对每个键算多组哈希并把对应位设为 1。查询时只要检查到任意一位为 0 就可断定该段绝无此键并直接跳过；若全为 1 则存在小概率假阳性，再去查稀疏索引确认即可。每键分配 10 位约有 1% 假阳性，不损害正确性却省去大量无效磁盘 I/O。",
+      "section": "bloom-filters",
+      "importance": 3,
+      "systems": ["RocksDB", "Cassandra", "HBase"]
+    },
+    {
+      "id": "size-tiered-compaction",
+      "name": "按大小分层压实",
+      "en": "Size-Tiered Compaction",
+      "aliases": [],
+      "def": "把较新且较小的 SSTable 逐步合并进较旧且较大的 SSTable 的 LSM 压实策略。",
+      "detail": "相比分级压实，它的后台合并频率相对柔和，能够吸收极高的写入吞吐量，适合写多读少场景。代价是存旧数据的 SSTable 会膨胀得极其庞大，合并这些大文件时必须预留大量临时磁盘空间，且读取可能需要检查较多段。",
+      "section": "sec_storage_lsm_compaction",
+      "importance": 2,
+      "systems": ["Cassandra", "ScyllaDB"]
+    },
+    {
+      "id": "leveled-compaction",
+      "name": "分级压实",
+      "en": "Leveled Compaction",
+      "aliases": [],
+      "def": "将键空间拆分为多个较小 SSTable 并把旧数据按层级逐层增量合并的 LSM 压实策略。",
+      "detail": "由于每层内部键范围切分清晰、压实更加增量，它所需临时与总磁盘空间远少于按大小分层压实，读取时通常也只需检查更少的 SSTable。特别适合以读为主，或少数热点键频繁改写而大量键极少变动的工作负载。",
+      "section": "sec_storage_lsm_compaction",
+      "importance": 2,
+      "systems": ["RocksDB", "Cassandra"]
+    },
+    {
+      "id": "embedded-database",
+      "name": "嵌入式数据库",
+      "en": "Embedded Database",
+      "aliases": ["嵌入式存储引擎"],
+      "def": "不通过网络服务接口，而是作为代码库直接嵌进应用进程里靠函数调用读写本地文件的数据库。",
+      "detail": "代表产品包括 SQLite、RocksDB、LMDB、DuckDB 和 KùzuDB。除用于移动设备本地保存数据外，如果后端数据集单机放得下且并发事务不多，或者多租户彼此完全隔离、互不跨租户查询，也能为每个租户直接跑独立的嵌入式实例。",
+      "section": "sec_storage_lsm_compaction",
+      "importance": 2,
+      "systems": ["SQLite", "RocksDB", "LMDB", "DuckDB", "KùzuDB"]
+    },
+    {
+      "id": "b-tree",
+      "name": "B 树",
+      "en": "B-Tree",
+      "aliases": ["B+ 树"],
+      "def": "把磁盘划分为固定大小页并允许就地覆写的平衡多路搜索树，是关系数据库标准索引。",
+      "detail": "1970 年问世，典型页大小为 4~16 KiB，靠页号和范围边界从根页指向子页直达叶页，分支因子达数百从而将深度控制在三四层 O(log n)。由于页就地更新且依赖页位置不变，崩溃安全需要依赖 WAL，读取性能稳定、范围扫描快，但随机写和碎片整理代价较高。",
+      "section": "sec_storage_b_trees",
+      "importance": 3,
+      "systems": ["PostgreSQL", "MySQL (InnoDB)", "SQL Server", "Oracle", "LMDB"]
+    },
+    {
+      "id": "write-ahead-log",
+      "name": "预写式日志",
+      "en": "Write-Ahead Log (WAL)",
+      "aliases": ["WAL", "预写日志"],
+      "def": "要求所有数据页改动在真正覆写树页之前必须先追加并 fsync 落盘的持久恢复日志。",
+      "detail": "B 树做页拆分需要同时覆写多个页，中途断电或非原子写页会导致孤儿页或页撕裂；同时树页常在内存缓冲后再刷盘。有了 WAL，只要记录刷盘就实现了持久性，重启时靠重放 WAL 把树还原到一致状态，也常用于内存库和工作流引擎持久化。",
+      "section": "sec_storage_btree_wal",
+      "importance": 3,
+      "systems": ["PostgreSQL", "MySQL (InnoDB)", "SQLite", "RocksDB"]
+    },
+    {
+      "id": "copy-on-write",
+      "name": "写时复制",
+      "en": "Copy-on-Write (CoW)",
+      "aliases": ["写时复制 B 树"],
+      "def": "不就地覆写旧页也不用 WAL，而是把改动的页写到新磁盘位置并新建父页版本的 B 树变体。",
+      "detail": "LMDB 等系统采用该方案实现崩溃原子性：只要新根页指针最后一次切过去之前，旧树的所有页依然完好无损。这免去了 WAL 的维护开销，同时以几乎零成本为快照隔离和多版本并发控制提供一致的只读视图。",
+      "section": "b-tree-variants",
+      "importance": 2,
+      "systems": ["LMDB"]
+    },
+    {
+      "id": "sequential-write",
+      "name": "顺序写入",
+      "en": "Sequential Write",
+      "aliases": ["顺序写"],
+      "def": "单次写出大片连续数据块而非四散更新离散小页的磁盘写入模式。",
+      "detail": "在机械硬盘上无需反复移动磁头和等待盘片旋转，吞吐远超随机写；在 SSD 上虽无机械限制，但因闪存按页写却按更大块擦除，顺序写让整块属于同一文件，删文件时整块直接擦除而无需垃圾回收搬运有效页，既快又少磨损闪存。",
+      "section": "sidebar_sequential",
+      "importance": 2,
+      "systems": ["RocksDB", "Cassandra"]
+    },
+    {
+      "id": "write-amplification",
+      "name": "写放大",
+      "en": "Write Amplification",
+      "aliases": [],
+      "def": "实际写入底层磁盘的总字节数（或 I/O 次数）与不带索引纯追加写入所需字节数之比。",
+      "detail": "B 树改几个字节也往往要写 WAL 加刷出整页；LSM 树需写容灾日志、刷内存表以及在多次后台压实中反复重写记录。典型负载下 LSM 因不写出整页且能块压缩通常写放大更低，直接提升写密集应用吞吐上限并延长 SSD 寿命。",
+      "section": "write-amplification",
+      "importance": 3,
+      "systems": ["RocksDB", "PostgreSQL", "MySQL"]
+    },
+    {
+      "id": "secondary-index",
+      "name": "二级索引",
+      "en": "Secondary Index",
+      "aliases": ["辅助索引"],
+      "def": "建在主键以外的列或字段上的索引，允许同一索引键值关联多条数据记录。",
+      "detail": "可用普通 B 树或 LSM 键值结构搭建，关键在于处理键不唯一的特性：要么将值存为匹配行 ID 列表，要么把行 ID 附在索引键末尾强制唯一。其底层价值存储可以是整行数据、主键或堆文件指针，也可以是额外冗余热列的覆盖索引。",
+      "section": "sec_storage_index_multicolumn",
+      "importance": 3,
+      "systems": ["PostgreSQL", "MySQL (InnoDB)", "SQL Server"]
+    },
+    {
+      "id": "clustered-index",
+      "name": "聚簇索引",
+      "en": "Clustered Index",
+      "aliases": ["聚集索引"],
+      "def": "将完整的实际行或记录数据直接存放在索引叶节点内部而不是只存引用的索引结构。",
+      "detail": "例如 MySQL InnoDB 强制将表的主键设为聚簇索引，SQL Server 允许每张表指定一个聚簇索引。好处是查到主键后无需再多一次跳转去读堆文件即可直接拿到整行数据，同时相关主键范围行在物理上具有顺序局部性。",
+      "section": "sec_storage_index_heap",
+      "importance": 2,
+      "systems": ["MySQL (InnoDB)", "SQL Server"]
+    },
+    {
+      "id": "heap-file",
+      "name": "堆文件",
+      "en": "Heap File",
+      "aliases": [],
+      "def": "索引之外专门用来存放无特定顺序实际记录行的文件，由索引保存指向行在其中物理位置的指针。",
+      "detail": "PostgreSQL 采用堆文件，当多个二级索引共同引用一行时，能避免在每个索引里重复保存行数据。若更新记录时不改键且新值不大于旧空间，可原地覆写；若新值过大必须搬迁，就需更新所有指向它的索引或留转发指针。",
+      "section": "sec_storage_index_heap",
+      "importance": 2,
+      "systems": ["PostgreSQL"]
+    },
+    {
+      "id": "covering-index",
+      "name": "覆盖索引",
+      "en": "Covering Index",
+      "aliases": ["包含列的索引"],
+      "def": "主数据仍存堆文件或聚簇索引，但额外在索引中附带保存部分表列以直接回答查询的索引。",
+      "detail": "它是只存引用和聚簇整行之间的折中。若某个查询所需的全部列都在该索引中，引擎就能在不解析主键或不访问堆文件的情况下直接返还结果，即“覆盖”了查询；代价是数据冗余占用额外空间并略微拖慢写入。",
+      "section": "sec_storage_index_heap",
+      "importance": 2,
+      "systems": ["PostgreSQL", "SQL Server", "MySQL"]
+    },
+    {
+      "id": "in-memory-database",
+      "name": "内存数据库",
+      "en": "In-Memory Database",
+      "aliases": [],
+      "def": "将全部数据集放在主内存中并用内存直接服务所有读取操作的数据库引擎。",
+      "detail": "除 Memcached 类纯缓存外，VoltDB、SingleStore、RAMCloud 与 Redis 等还通过电池 RAM、追加磁盘日志、快照或网络副本实现持久性。其提速本质并非省掉读磁盘（OS 页缓存也能缓存），而是免去了把内存对象编码成磁盘字节布局的 CPU 开销，且能轻松支持集合、优先队列等复杂结构。",
+      "section": "sec_storage_inmemory",
+      "importance": 3,
+      "systems": ["Redis", "Memcached", "VoltDB", "SingleStore", "RAMCloud"]
+    },
+    {
+      "id": "table-format",
+      "name": "表格式",
+      "en": "Table Format",
+      "aliases": ["开放表格式"],
+      "def": "在不可变的列存储文件之上管理表结构、文件清单、行列删改、时间旅行与事务的元数据层。",
+      "detail": "在存算分离的云原生数据湖架构中，Parquet 等底层文件写后不可变。Apache Iceberg 与 Databricks Delta 等表格式用一个独立文件协议记录哪些数据文件构成了当前表以及历史版本，弥补了对象存储只管单个对象却缺乏表级语义与事务的空缺。",
+      "section": "sec_cloud_data_warehouses",
+      "importance": 2,
+      "systems": ["Apache Iceberg", "Databricks Delta"]
+    },
+    {
+      "id": "row-oriented-storage",
+      "name": "面向行存储",
+      "en": "Row-Oriented Storage",
+      "aliases": ["行式存储", "行存"],
+      "def": "把同一条记录的所有字段连续挨着存储在磁盘或文档字节流中的布局方式。",
+      "detail": "大多数 OLTP 关系库和文档库采用行存，非常契合按主键取整行或单行小规模改写。但在面对超百列的数仓事实表而查询只需读取其中四五列时，行存引擎仍不得不把整行所有列从磁盘载入内存并逐个解析后再丢弃，产生巨大的无用 I/O 与解码浪费。",
+      "section": "sec_storage_column",
+      "importance": 2,
+      "systems": ["PostgreSQL", "MySQL", "MongoDB"]
+    },
+    {
+      "id": "column-oriented-storage",
+      "name": "列式存储",
+      "en": "Column-Oriented Storage",
+      "aliases": ["列存", "面向列存储"],
+      "def": "不把同一行的字段放一起，而是将不同行同一列的所有值连续存放以大幅削减分析读取量的布局。",
+      "detail": "各列独立存储但必须严格保持相同的行序，通常把千万级大表切成数千至数百万行的块并按时间戳或关键列分组。查询只读、只解压自己用到的少数列，配合块裁剪和列压缩成为 Snowflake、DuckDB、Parquet 和 ORC 等所有分析系统的标配。",
+      "section": "sec_storage_column",
+      "importance": 3,
+      "systems": ["Snowflake", "DuckDB", "Parquet", "ORC", "Apache Arrow"]
+    },
+    {
+      "id": "column-compression",
+      "name": "列压缩",
+      "en": "Column Compression",
+      "aliases": [],
+      "def": "利用同一列内数据类型一致且取值大量重复的特性，对单列数据执行极高压缩比的编码技术。",
+      "detail": "列式布局让同列连续值拥有高度局部相似性，能结合字典、位图与游程编码把存储体积与磁盘/网络传输带宽压缩数倍。若表先按低基数首列排序，重复值连成极长区段，几十亿行的单列往往可压缩到几 KB。",
+      "section": "sec_storage_column_compression",
+      "importance": 2,
+      "systems": ["Snowflake", "Vertica", "Parquet", "Apache Pinot", "Apache Druid"]
+    },
+    {
+      "id": "bitmap-encoding",
+      "name": "位图编码",
+      "en": "Bitmap Encoding",
+      "aliases": ["位图索引"],
+      "def": "把一个有 n 个不同值的列拆成 n 张每行占一位的 0/1 位图，用来高效压缩并执行集合逻辑运算。",
+      "detail": "当一列的不同取值远少于总行数时非常管用。IN 条件可直接对应几张位图做按位或，多列 AND 条件只需对相同行号排列的两张位图做按位与。实际存储时会搭配游程编码或 Roaring 自适应编码进一步压掉大量连续的 0。",
+      "section": "sec_storage_column_compression",
+      "importance": 2,
+      "systems": ["Vertica", "Apache Pinot", "Apache Druid", "Lucene"]
+    },
+    {
+      "id": "run-length-encoding",
+      "name": "游程编码",
+      "en": "Run-Length Encoding (RLE)",
+      "aliases": ["RLE"],
+      "def": "不逐位记录重复序列，而是只存储“某个值或 0/1 连续出现了多少次”的紧凑压缩编码。",
+      "detail": "在稀疏位图和经排序的主列中极其有效：大量连续的 0 或连续相同的日期 ID 可被压成极短的长度计数值。Roaring 位图会在原始位图和游程编码之间自动切换，始终挑选体积更小的那种表示。",
+      "section": "sec_storage_column_compression",
+      "importance": 2,
+      "systems": ["Vertica", "Roaring Bitmap"]
+    },
+    {
+      "id": "wide-column-model",
+      "name": "宽列数据模型",
+      "en": "Wide-Column Model",
+      "aliases": ["宽列", "列族模型"],
+      "def": "允许每行拥有数千列且各行列集合可以不同的模式，底层物理上仍面向行存储同一行的数据。",
+      "detail": "尽管名字里带有“列”字，Google Bigtable、Apache HBase 和 Accumulo 等宽列数据库（也称列族模型）会把同一行或同一列族的所有值存在一起，属于面向行存储的变体，绝不能将其误认为只按列聚合存放的分析型列式数据库。",
+      "section": "sec_storage_column_compression",
+      "importance": 2,
+      "systems": ["Bigtable", "HBase", "Apache Accumulo"]
+    },
+    {
+      "id": "query-compilation",
+      "name": "查询编译",
+      "en": "Query Compilation",
+      "aliases": ["JIT 查询编译"],
+      "def": "将分析 SQL 动态生成并编译为针对内存列数据运行紧凑循环的原生机器码的执行技术。",
+      "detail": "相比逐行查询通用数据结构解释执行的慢速算子，查询编译借助 LLVM 等编译器在运行前即时生成无多余函数调用、逐行顺序读列并输出的机器代码。能充分利用 CPU 流水线、减少分支预测错误，并直接省去解释器分派开销。",
+      "section": "sec_storage_vectorized",
+      "importance": 2,
+      "systems": ["SingleStore", "HyPer", "Snowflake"]
+    },
+    {
+      "id": "vectorized-processing",
+      "name": "向量化处理",
+      "en": "Vectorized Processing",
+      "aliases": ["向量化执行"],
+      "def": "维持预定义固定算子的解释执行框架，但每次不是逐行迭代而是成批处理一列中大量数据的执行技术。",
+      "detail": "算子接收整批列数据或过滤位图（如用 SIMD 单指令多数据指令一口气做按位与），在紧凑内层循环中连续访存并直接操作未解码的压缩数据。它和查询编译都能榨干现代 CPU 缓存与流水线性能，需注意其“向量”与语义搜索里的浮点向量毫无关系。",
+      "section": "sec_storage_vectorized",
+      "importance": 2,
+      "systems": ["DuckDB", "Snowflake", "ClickHouse", "Vectorwise"]
+    },
+    {
+      "id": "materialized-view",
+      "name": "物化视图",
+      "en": "Materialized View",
+      "aliases": [],
+      "def": "将某条查询的实际计算结果真正写入磁盘作为副本并在源数据变动时持续更新的关系表对象。",
+      "detail": "虚拟视图只是 SQL 快捷写法，每次查询都会现场展开；物化视图则付出额外的写入维护开销，为高频重复读取的复杂查询预先准备好答案。既有内置支持的传统数据库，也有 Materialize 这类专注于增量维持物化视图的系统。",
+      "section": "sec_storage_materialized_views",
+      "importance": 2,
+      "systems": ["PostgreSQL", "Materialize", "Oracle"]
+    },
+    {
+      "id": "data-cube",
+      "name": "多维数据集",
+      "en": "Data Cube",
+      "aliases": ["OLAP 多维数据集", "OLAP Cube"],
+      "def": "预先按照多个选定维度组合计算好 SUM、COUNT 等聚合网格以便瞬时响应汇总的物化聚合结构。",
+      "detail": "通过在日期、产品、门店等维度交叉格子上保存预聚合值并沿各轴再汇总，查询昨日总销售额等需求不必再扫描百万级事实行。代价是丧失了即席查询的灵活性：若某属性未被建为维度就无法在立方体中筛选，因此只用作辅助性能优化。",
+      "section": "sec_storage_materialized_views",
+      "importance": 2,
+      "systems": ["Apache Pinot", "Apache Druid"]
+    },
+    {
+      "id": "concatenated-index",
+      "name": "联合索引",
+      "en": "Concatenated Index",
+      "aliases": ["组合索引"],
+      "def": "按索引定义指定顺序将多个列的值依次拼接成单一复合键的传统多列索引。",
+      "detail": "类似纸质电话簿按（姓，名）排序：能高效查询某个姓氏或特定姓名组合，却对单独按名字查询毫无帮助。因此面对同时独立约束两个维度的矩形范围查询（例如同时卡住经度区间和纬度区间），联合索引无法同时缩窄两维范围。",
+      "section": "sec_storage_multidimensional",
+      "importance": 2,
+      "systems": ["PostgreSQL", "MySQL"]
+    },
+    {
+      "id": "multidimensional-index",
+      "name": "多维索引",
+      "en": "Multidimensional Index",
+      "aliases": [],
+      "def": "能够同时按照两个或更多独立字段的条件联合收窄查询范围的特化索引结构。",
+      "detail": "常用于地图矩形区域内按经纬度同时搜餐厅、按 RGB 范围找商品或按时间与温度区间查气象观测。实现方式包括通过空间填充曲线映射成一维建 B 树、使用 R 树或 Bkd 树等专用空间划分树，以及用规则三角形或六边形网格划区。",
+      "section": "sec_storage_multidimensional",
+      "importance": 2,
+      "systems": ["PostGIS", "PostgreSQL"]
+    },
+    {
+      "id": "r-tree",
+      "name": "R 树",
+      "en": "R-Tree",
+      "aliases": [],
+      "def": "通过将空间不断划分成彼此邻近的边界矩形让相近点落在同一子树中的专门多维空间索引。",
+      "detail": "比如 PostGIS 依托 PostgreSQL 的通用搜索树机制实现 R 树地理索引，能直接回答二维及低维空间范围查询而不像联合索引那样只能顾一头。但随着维度升高到上百上千维（如语义向量），R 树会迅速失效，必须改用平面、IVF 或 HNSW 等向量索引。",
+      "section": "sec_storage_multidimensional",
+      "importance": 2,
+      "systems": ["PostGIS", "PostgreSQL"]
+    },
+    {
+      "id": "full-text-search",
+      "name": "全文检索",
+      "en": "Full-Text Search",
+      "aliases": [],
+      "def": "在海量文本文档任意位置中按关键词（含词干、同义词和拼写容错）检索匹配文档的搜索技术。",
+      "detail": "可抽象为把每个可能出现的词项看作一个独立 0/1 维度的超大规模多维查询，不同语言还需专门分词。实际搜索引擎通常用倒排索引匹配多词与运算，并借助 n-gram 子串或莱文斯坦自动机提供正则子串和编辑距离容错查询。",
+      "section": "sec_storage_full_text",
+      "importance": 3,
+      "systems": ["Lucene", "Elasticsearch", "Solr", "PostgreSQL (GIN)"]
+    },
+    {
+      "id": "inverted-index",
+      "name": "倒排索引",
+      "en": "Inverted Index",
+      "aliases": ["倒排列表"],
+      "def": "以词项为键、以所有包含该词项的文档 ID 列表（倒排列表）或稀疏位图为值的键值索引。",
+      "detail": "多词 AND 查询本质上与数仓向量化位图运算同构，只需加载各词项位图做按位与。Lucene 将词项映射存成类似 SSTable 的不可变有序文件并在后台合并，结合基于字典树有限状态自动机转换的莱文斯坦自动机，可快速完成模糊拼写纠错检索。",
+      "section": "sec_storage_full_text",
+      "importance": 3,
+      "systems": ["Lucene", "Elasticsearch", "Solr", "PostgreSQL (GIN)"]
+    },
+    {
+      "id": "vector-embedding",
+      "name": "向量嵌入",
+      "en": "Vector Embedding",
+      "aliases": ["嵌入向量"],
+      "def": "由神经网络等嵌入模型将文本、图像或音视频映射成的表示高维抽象语义坐标的浮点数组。",
+      "detail": "维数常超一千维，模型让语义相近的内容（哪怕字面完全不同，如“取消订阅”和“关闭账户”）在空间位置上彼此靠近。检索时通过余弦相似度或欧氏距离衡量空间距离，如今模型正从单文本转向支持图文等多模态联合嵌入。",
+      "section": "id92",
+      "importance": 3,
+      "systems": ["Word2Vec", "BERT", "GPT"]
+    },
+    {
+      "id": "vector-index",
+      "name": "向量索引",
+      "en": "Vector Index",
+      "aliases": ["向量数据库索引"],
+      "def": "在高维浮点向量集合上高效检索与查询向量距离最接近文档的专业索引结构。",
+      "detail": "面对上千维的高维空间，传统 R 树彻底失效，需要专门设计的索引方案。精确的平面索引需遍历逐个算距离，速度较慢；为规模化实时检索，主流向量数据库和 pgvector 等扩展普遍采用 IVF 或 HNSW 等近似最近邻索引换取极高吞吐。",
+      "section": "id92",
+      "importance": 3,
+      "systems": ["Faiss", "pgvector"]
+    },
+    {
+      "id": "ivf-index",
+      "name": "倒排文件索引",
+      "en": "Inverted File (IVF) Index",
+      "aliases": ["IVF 索引", "IVF"],
+      "def": "把高维向量空间预先聚类为若干质心分区，查询时只检查距离最近的少数分区的近似向量索引。",
+      "detail": "通过缩减候选比较数量大幅超越全量平面索引。代价是近似性：离查询很近的向量可能恰好被划进相邻质心分区而被漏掉，查询时可通过调大检查分区的探测数（probes）来用额外计算换取更高召回精度。",
+      "section": "id92",
+      "importance": 2,
+      "systems": ["Faiss", "pgvector"]
+    },
+    {
+      "id": "hnsw",
+      "name": "分层可导航小世界",
+      "en": "Hierarchical Navigable Small World (HNSW)",
+      "aliases": ["HNSW"],
+      "def": "维护多层由近邻向量边连成的小世界图，查询从稀疏顶层沿边逐层下沉逼近目标的近似向量索引。",
+      "detail": "顶层节点少、跨度大，负责迅速逼近大致区域；随后跳入下一层同一个节点并在连接更密集的邻居中继续寻路，直到最底层精细收敛。它是业界最主流的高维向量索引之一，在 Faiss 和 PostgreSQL 的 pgvector 中都有广泛实现。",
+      "section": "id92",
+      "importance": 2,
+      "systems": ["Faiss", "pgvector"]
+    }
+  ],
+  "relations": [
+    { "from": "index", "to": "log", "type": "contrasts", "label": "仅追加日志写最快，建索引以写代价换快读" },
+    { "from": "hash-index", "to": "log-structured-storage", "type": "is-a", "label": "内存哈希表配追加日志是最早的日志结构索引" },
+    { "from": "lsm-tree", "to": "log-structured-storage", "type": "is-a", "label": "以不可变有序段与后台压实为核心的引擎流派" },
+    { "from": "sstable", "to": "lsm-tree", "type": "part-of", "label": "磁盘上的不可变按键有序文件构成 LSM 存储底座" },
+    { "from": "memtable", "to": "lsm-tree", "type": "part-of", "label": "在内存中吸收乱序写入并排序的缓冲结构" },
+    { "from": "memtable", "to": "write-ahead-log", "type": "uses", "label": "靠独立追加日志保障断电崩溃时不丢内存表数据" },
+    { "from": "sparse-index", "to": "sstable", "type": "part-of", "label": "按数据块首键建立轻量索引缩小内存占用" },
+    { "from": "compaction", "to": "lsm-tree", "type": "part-of", "label": "后台归并旧段去重并控制查询穿透段数" },
+    { "from": "tombstone", "to": "compaction", "type": "uses", "label": "追加删除标记并靠后台压实清除旧版本记录" },
+    { "from": "lsm-tree", "to": "bloom-filter", "type": "uses", "label": "快速排除绝不含目标键的段以减少无效磁盘读取" },
+    { "from": "size-tiered-compaction", "to": "compaction", "type": "is-a", "label": "把小段并入大段的压实策略，偏重高写入吞吐" },
+    { "from": "leveled-compaction", "to": "compaction", "type": "is-a", "label": "按键范围切段分层的增量压实，偏重读取和省盘" },
+    { "from": "size-tiered-compaction", "to": "leveled-compaction", "type": "contrasts", "label": "写入吞吐与临时空间对比增量瘦身与读效率" },
+    { "from": "lsm-tree", "to": "sequential-write", "type": "uses", "label": "把随机插入聚拢后整段顺序刷盘" },
+    { "from": "lsm-tree", "to": "object-storage", "type": "enables", "label": "一次写成且不可变的段天然契合对象存储" },
+    { "from": "lsm-tree", "to": "backpressure", "type": "causes", "label": "后台压实赶不上写入时内存表满会迫使引擎暂停读写" },
+    { "from": "b-tree", "to": "index", "type": "is-a", "label": "基于固定大小页就地覆写的平衡树索引" },
+    { "from": "lsm-tree", "to": "b-tree", "type": "contrasts", "label": "不可变顺序段合并对比固定页就地覆写" },
+    { "from": "b-tree", "to": "write-ahead-log", "type": "uses", "label": "写树页前先写 WAL 并 fsync 防止孤儿页与页撕裂" },
+    { "from": "copy-on-write", "to": "write-ahead-log", "type": "contrasts", "label": "写新位置重建父页版本从而免去 WAL" },
+    { "from": "b-tree", "to": "write-amplification", "type": "causes", "label": "小改动也需写 WAL 并覆写整页放大磁盘 I/O" },
+    { "from": "lsm-tree", "to": "write-amplification", "type": "causes", "label": "写入随多轮压实反复重写但通常总放大低于 B 树" },
+    { "from": "secondary-index", "to": "index", "type": "is-a", "label": "按主键之外的列组织非唯一键的派生索引" },
+    { "from": "clustered-index", "to": "heap-file", "type": "contrasts", "label": "在索引内直存整行数据对比把行存在无序堆文件" },
+    { "from": "covering-index", "to": "heap-file", "type": "solves", "label": "索引冗余存部分常用列以减少回查堆文件的次数" },
+    { "from": "in-memory-database", "to": "log", "type": "uses", "label": "靠磁盘仅追加变更日志与快照实现持久化" },
+    { "from": "embedded-database", "to": "b-tree", "type": "uses", "label": "SQLite 与 LMDB 等嵌入式引擎基于 B 树实现" },
+    { "from": "embedded-database", "to": "lsm-tree", "type": "uses", "label": "RocksDB 等嵌入式引擎以 LSM 树为核心" },
+    { "from": "column-oriented-storage", "to": "row-oriented-storage", "type": "contrasts", "label": "同列挨着存省去无效列 I/O 对比整行连续存放" },
+    { "from": "column-oriented-storage", "to": "olap", "type": "enables", "label": "支撑宽表只扫少数列的大规模分析聚集查询" },
+    { "from": "column-oriented-storage", "to": "column-compression", "type": "enables", "label": "同列数值高度相似重复为极限压缩创造条件" },
+    { "from": "bitmap-encoding", "to": "column-compression", "type": "is-a", "label": "适合低基数分析列的 0/1 位图表示方法" },
+    { "from": "run-length-encoding", "to": "bitmap-encoding", "type": "solves", "label": "压缩稀疏位图里成片的连续 0 或 1" },
+    { "from": "wide-column-model", "to": "row-oriented-storage", "type": "is-a", "label": "虽称宽列但物理上仍把同行所有列放在一起" },
+    { "from": "wide-column-model", "to": "column-oriented-storage", "type": "contrasts", "label": "列族面向行物理布局对比面向列分析物理布局" },
+    { "from": "table-format", "to": "column-oriented-storage", "type": "uses", "label": "在不可变列存储文件上构建表语义与事务" },
+    { "from": "table-format", "to": "object-storage", "type": "uses", "label": "以元数据文件定义云对象存储上的数据表边界" },
+    { "from": "separation-of-storage-and-compute", "to": "data-warehouse", "type": "enables", "label": "让云数仓的存储容量与计算资源独立弹性伸缩" },
+    { "from": "query-compilation", "to": "vectorized-processing", "type": "contrasts", "label": "SQL 即时编译成机器码循环对比预定义算子批处理" },
+    { "from": "vectorized-processing", "to": "bitmap-encoding", "type": "uses", "label": "成批直接对压缩位图执行 SIMD 按位逻辑运算" },
+    { "from": "data-cube", "to": "materialized-view", "type": "is-a", "label": "按固定维度预先聚合并落盘的网格物化视图" },
+    { "from": "materialized-view", "to": "olap", "type": "enables", "label": "预存高频分析汇总结果以换取瞬间查询响应" },
+    { "from": "concatenated-index", "to": "b-tree", "type": "uses", "label": "将多列按序拼成单一键交由 B 树排序" },
+    { "from": "multidimensional-index", "to": "concatenated-index", "type": "contrasts", "label": "同时收窄多维范围对比只能按首列前缀筛选" },
+    { "from": "r-tree", "to": "multidimensional-index", "type": "is-a", "label": "按邻近空间划分矩形子树的空间索引代表" },
+    { "from": "inverted-index", "to": "full-text-search", "type": "enables", "label": "把词项映射到文档列表支撑高效关键词组合检索" },
+    { "from": "inverted-index", "to": "sstable", "type": "uses", "label": "Lucene 将倒排映射存入不可变有序段并后台合并" },
+    { "from": "vector-index", "to": "vector-embedding", "type": "uses", "label": "按距离函数组织并搜索高维浮点语义向量" },
+    { "from": "ivf-index", "to": "vector-index", "type": "is-a", "label": "按质心聚类并靠 probes 参数调控的近似向量索引" },
+    { "from": "hnsw", "to": "vector-index", "type": "is-a", "label": "靠多层近邻图逐层下沉寻路的近似向量索引" },
+    { "from": "r-tree", "to": "vector-index", "type": "contrasts", "label": "适用低维空间坐标对比专为上千维设计的向量索引" }
+  ],
+  "comparisons": [
+    {
+      "title": "LSM 树 vs B 树存储引擎",
+      "section": "sec_storage_btree_lsm_comparison",
+      "headers": ["对比维度", "LSM 树", "B 树"],
+      "rows": [
+        ["磁盘存储单元", "大小可变的不可变段文件（几 MB 及以上）", "固定大小的页（常见 4~16 KiB）"],
+        ["底层写入方式", "写内存表与日志，攒批后大块顺序写段", "查找目标页后在原位置就地覆写"],
+        ["点查稳定性", "需查内存表及多个段，靠布隆过滤器加速，偶有背压尖峰", "每层读一页，三四层即定位，响应时间可预测"],
+        ["范围查询", "布隆过滤器失效，需并行扫描并合并多个段，开销较高", "叶页本来有序（或带兄弟指针），范围扫描快"],
+        ["写放大与 SSD 损耗", "免写整页且支持块压缩，典型负载下写放大更低", "小改动也得写 WAL 并覆写整页，随机写加剧 SSD GC"],
+        ["磁盘碎片与快照", "定期压实无空闲页，文件更小；不可变段极易做时间点快照", "删键留空页碎片需 vacuum 整理；就地覆写难做轻量快照"]
+      ],
+      "note": "经验上 LSM 偏重高吞吐写入、B 树偏重稳定低延迟读取，但实际表现高度敏感于具体负载，应做足够长周期的实测。"
+    },
+    {
+      "title": "按大小分层压实 vs 分级压实",
+      "section": "sec_storage_lsm_compaction",
+      "headers": ["维度", "按大小分层压实（Size-Tiered）", "分级压实（Leveled）"],
+      "rows": [
+        ["合并机制", "将较新、较小的 SSTable 逐步并入较旧、较大的 SSTable", "将键范围拆入较小 SSTable，旧数据逐层增量移入下一层级"],
+        ["磁盘空间占用", "旧数据段体积庞大，合并期间需要大量额外临时磁盘空间", "压实更为增量，不需要巨型临时空间，总体占盘更少"],
+        ["读写优势偏向", "更扛超高写入吞吐", "读取效率更高，查找只需检查较少 SSTable"],
+        ["典型适用负载", "写多读少的工作负载", "读为主，或少数键频繁更新、多数键极少变动的负载"]
+      ]
+    },
+    {
+      "title": "面向行存储 vs 列式存储 vs 宽列模型",
+      "section": "sec_storage_column",
+      "headers": ["维度", "面向行存储", "列式存储", "宽列模型（列族）"],
+      "rows": [
+        ["物理存放方式", "同一行所有列（或整份文档）连续存放", "同一列在不同行的值连续存放，各列保持同行序", "同一行或列族的所有列物理上仍存放在一起"],
+        ["典型代表", "PostgreSQL, MySQL, MongoDB", "Snowflake, DuckDB, Parquet, ORC", "Google Bigtable, HBase, Accumulo"],
+        ["擅长查询模式", "OLTP 按键读写少数完整记录", "OLAP 扫数百万行但只取其中几列的聚集计算", "高吞吐按键读写稀疏多列记录"]
+      ],
+      "note": "宽列数据模型只是在逻辑上允许各行拥有不同列名，物理本质仍属于面向行存储，切勿与列式数仓混为一谈。"
+    },
+    {
+      "title": "三种高维向量索引对比",
+      "section": "id92",
+      "headers": ["索引类型", "实现机制", "精度与速度特征", "典型权衡"],
+      "rows": [
+        ["平面索引（Flat）", "向量原样存放，查询时与每个向量算距离", "结果 100% 精确，但向量多时非常慢", "适合小规模数据集或作为召回基准"],
+        ["倒排文件索引（IVF）", "先聚类成若干质心分区，查询只比对临近分区", "近似结果；最近邻可能跨分区被漏掉", "增大探测数（probes）可提准但会拖慢查询"],
+        ["分层可导航小世界（HNSW）", "多层近邻图，顶层节点稀、底层密，逐层寻路下沉", "近似结果；在速度和召回之间平衡较好", "需占用较高内存维护多层图边指针"]
+      ]
+    }
+  ],
+  "pitfalls": [
+    {
+      "myth": "内存数据库之所以比基于磁盘的数据库快，是因为它不用去磁盘读数据。",
+      "truth": "只要物理内存够用，传统磁盘存储引擎靠操作系统的页缓存同样几乎不用真正读盘。内存数据库真正省掉的，是把内存中的指针数据结构编码序列化成可落盘字节布局的开销。",
+      "section": "sec_storage_inmemory"
+    },
+    {
+      "myth": "布隆过滤器存在假阳性，所以查到“有”或“没有”都不一定准，不能用在严谨的数据库里。",
+      "truth": "布隆过滤器只有假阳性（误报存在），绝无假阴性。只要任一位为 0 就肯定不在此段，可放心跳过；报“有”时引擎会再去查稀疏索引并核对数据块，假阳性最多只是多干一点活，完全不会返回错误结果。",
+      "section": "bloom-filters"
+    },
+    {
+      "myth": "往刚启动的空 LSM 树引擎灌数据跑出极高吞吐，就证明它在生产环境一直能维持这个写入速度。",
+      "truth": "基准测试时间不够长会掩盖写放大和压实压力。刚开始写空库时后台还没有触发压实，全部磁盘带宽都在服务新写入；随着段越攒越多，后台压实就会和前台写入抢带宽甚至引发内存表满背压。",
+      "section": "write-amplification"
+    },
+    {
+      "myth": "Bigtable 和 HBase 被称为宽列数据库，所以它们底层和 Snowflake、Parquet 一样采用了列式存储。",
+      "truth": "这是纯粹的术语误会。宽列（或列族）模型只是每行可以有数千列且各行列不同，在物理存储上，它依然把同一行的所有值挨着存成面向行布局；而真正的列式存储是跨行把同一列的所有值聚在一起。",
+      "section": "sec_storage_column_compression"
+    },
+    {
+      "myth": "只要给地图表建一个（latitude, longitude）联合索引，就能高效找出任意矩形屏幕内的所有餐厅。",
+      "truth": "联合索引把纬度拼在经度前面，本质上仍是一维有序映射。它只能先卡死某一纬度区间再扫掉全地球经度，或者反过来，无法同时收缩两个维度；必须用空间填充曲线或 R 树等多维空间索引。",
+      "section": "sec_storage_multidimensional"
+    },
+    {
+      "myth": "分析型引擎说的“向量化处理”和 AI 语义检索说的“向量嵌入”指的是同一种东西。",
+      "truth": "两者只是中文译名撞车。向量化处理指把列中的一批数据（比特或值）批量交给算子配合 CPU SIMD 并行执行；向量嵌入则是神经网络把文本或多模态内容映射成的千维浮点空间坐标。",
+      "section": "id92"
+    },
+    {
+      "myth": "在 LSM 树数据库里执行一次 DELETE 后，那条敏感记录在物理磁盘上就立刻彻底消失了。",
+      "truth": "LSM 引擎的段文件不可变，删除只是在当前日志和内存表里追加一条墓碑记录。旧记录仍留在底下的各个 SSTable 层级里，直到后台压实把墓碑一直传播合并进最旧的那一层才会真正擦除。",
+      "section": "disk-space-usage"
+    }
+  ],
+  "quiz": [
+    {
+      "q": "你在写一个日志结构哈希索引原型，把全量键偏移量缓存在内存。随着业务数据膨胀到 2 TB，新机器启动变得极慢，且按时间区间扫描订单号接口耗时飙升。下列哪一项精准指出了该方案的两个根因？",
+      "options": [
+        "纯哈希映射无法做范围扫描（只能逐键查），且断电重启后必须全量扫描日志文件来重建内存哈希表",
+        "内存哈希索引不允许覆写旧键，且操作系统页缓存永远不会缓存仅追加文件",
+        "哈希索引每次写入都要执行至少 4 层 B 树页拆分，导致严重的孤儿页问题",
+        "哈希表本身在内存里是按值排序的，导致写入时每次都要归并整个文件"
+      ],
+      "answer": 0,
+      "explain": "哈希索引不按键排序，扫描 10000 到 19999 只能逐个哈希查找；同时内存哈希表未持久化，崩溃重启只能扫描全部日志恢复每个键的最新偏移。其余选项均与哈希索引特征不符（OS 会缓存热块，哈希表无 B 树页拆分也不是按键排序的）。",
+      "section": "sec_storage_log_structured"
+    },
+    {
+      "q": "某团队使用基于 LSM 树的 RocksDB 存储千万级热点用户会话。最近发现一旦写入流量拉满，接口的 P99 延迟偶尔会突然卡死几百毫秒甚至几秒，过一会儿又恢复。最符合 LSM 树底层机理的原因是什么？",
+      "options": [
+        "B 树正在执行页拆分并重写全部父页，引发孤儿页锁定",
+        "堆文件里的更新记录变大了，触发了全库二级索引指针迁徙",
+        "布隆过滤器发生了假阴性，迫使查询漏掉了最新写入的内存表",
+        "写入过快导致后台压实来不及消化段文件，内存表写满时引擎施加了背压，暂时阻塞全部读写"
+      ],
+      "answer": 3,
+      "explain": "高写入负载下如果后台压实和刷盘跟不上新写入速度，LSM 的内存表写满后无法腾出空间，RocksDB 等引擎会施加背压暂停所有读写，造成延迟尖峰。LSM 不做 B 树页拆分或堆文件搬迁，且布隆过滤器不会产生假阴性。",
+      "section": "read-performance"
+    },
+    {
+      "q": "在一个写少读多、并且需要频繁按用户 ID 范围扫描的场景中，需要在一个仅 4 核 CPU 的 LSM 树节点上优化“查询不存在的键”耗时太长且磁盘临时空间紧张的问题。哪组调整最对症？",
+      "options": [
+        "改用按大小分层压实，并关闭布隆过滤器以减少 CPU 位运算",
+        "禁用内存表容灾日志，同时加大内存表阈值到 10 GB",
+        "把稀疏索引去掉，改回把全部键和值存在未排序堆文件里",
+        "给每个 SSTable 分配充足的布隆过滤器位数，并将压实策略配置为分级压实（Leveled）"
+      ],
+      "answer": 3,
+      "explain": "布隆过滤器专门用几步位运算跳过绝对不存在目标键的 SSTable，避免无谓读盘；分级压实按键范围拆分并分层增量合并，读检查的段更少、占用的总磁盘与临时空间也远低于按大小分层压实。注意布隆过滤器救不了范围扫描，但能显著加速不存在的键的点查。",
+      "section": "sec_storage_lsm_compaction"
+    },
+    {
+      "q": "为什么即使在没有机械磁头的现代 NVMe SSD 上，LSM 树的顺序刷盘仍然往往比 B 树的分散就地覆写吞吐更高、硬盘寿命更长？",
+      "options": [
+        "因为 NVMe SSD 在内核态自动把所有 4 KiB 随机写入改写成了布隆过滤器",
+        "因为 SSD 不允许任何形式的就地覆盖写入页，每次更新必须先停机执行一次 PostgreSQL vacuum",
+        "因为闪存按 4 KiB 页读写却必须按约 512 KiB 块擦除，随机写让有效页和无效页混杂，触发更多擦除前垃圾回收搬运，既抢带宽又加速磨损",
+        "因为 SSD 只有单一磁头，随机寻道需要等待盘片转到对应扇区"
+      ],
+      "answer": 2,
+      "explain": "闪存的读写页粒度（约 4 KiB）远小于擦除块粒度（约 512 KiB）。随机写把有效页和淘汰页搅在一起，控制器擦块前必须靠垃圾回收（GC）搬迁有效页，消耗大量额外写入带宽和闪存擦写寿命；而顺序写容易让整块属于同一个文件，删时直接整块擦除。",
+      "section": "sidebar_sequential"
+    },
+    {
+      "q": "为什么经典 B 树存储引擎在对树页做了就地修改前，必须先往一个单独的仅追加文件写入日志并调用 `fsync()`？",
+      "options": [
+        "为了减少范围查询时在叶页之间跳转的分支因子",
+        "因为这是列式存储实现游程编码和按位与运算的前提",
+        "为了防止拆分页覆写多页时中途崩溃留下孤儿页或非原子写留下的半截撕裂页，确保崩溃后能恢复到一致状态",
+        "因为 B 树内存表只在内存中保留偏移量，断电会彻底清空全部键"
+      ],
+      "answer": 2,
+      "explain": "拆分页往往涉及同时覆写两个子页和父页，若写到一半崩溃就会损坏树拓扑留下孤儿页，硬件未能原子写完一整页还会产生页撕裂。WAL 记录每次修改意图并 fsync 落盘，既保住未刷盘缓冲页的持久性，也支撑崩溃重启后的状态修复。",
+      "section": "sec_storage_btree_wal"
+    },
+    {
+      "q": "你的系统在 MySQL（InnoDB）有一张用户表，几乎所有高并发查询都是 `SELECT status, last_login FROM users WHERE email = ?`，而该表还有十几个大体积文本列。如果不想把整个表都按 email 重新排序存储，下列哪种索引优化最有效？",
+      "options": [
+        "在 `(email)` 上建二级索引并额外包含 `status` 和 `last_login` 列构成覆盖索引",
+        "把表的聚簇索引从主键改成自增随机哈希值",
+        "把 `users` 表的存储引擎迁移到 Parquet 文件格式放在本地磁盘",
+        "给 `email` 建一个 3-gram 倒排索引配合莱文斯坦自动机"
+      ],
+      "answer": 0,
+      "explain": "InnoDB 的普通二级索引只存对应行的主键，查完还要回主键聚簇索引拿其他列。用包含 `(status, last_login)` 的覆盖索引，让查询所需的全部列都在该索引中直接返还，彻底省掉回查主键聚簇索引的额外 I/O，代价只是略增索引体积与写入开销。",
+      "section": "sec_storage_index_heap"
+    },
+    {
+      "q": "架构评审时有同事提议：“把用户资料库换成内存数据库 Redis 或 VoltDB 吧，因为普通磁盘库每次请求都要读磁盘实在太慢了。”以下哪句反驳最切中要点？",
+      "options": [
+        "内存数据库其实也必须用磁盘预写日志保证持久性，所以它并不完全算内存服务",
+        "如果工作集能放进内存，磁盘数据库靠操作系统页缓存同样不用真读盘；内存库提速真正靠的是省掉了把内存结构编码序列化成磁盘格式这一步",
+        "内存数据库只能用来做 Memcached 式易失缓存，绝不能用于承载持久化业务状态",
+        "磁盘数据库的 B 树没有写入放大，因此写入性能永远比内存数据库更快"
+      ],
+      "answer": 1,
+      "explain": "这是对内存数据库最常见的误解。只要内存足够，操作系统会把热数据块缓存在内存里，磁盘引擎也几乎不走物理读盘；内存数据库真正的性能红利来自免除了将数据组织成可写盘二进制布局的序列化与编码 CPU 开销。",
+      "section": "sec_storage_inmemory"
+    },
+    {
+      "q": "某数据湖团队把数万亿行零售交易写成了对象存储（如 S3）上的 Parquet 列式文件。产品要求每天要按法规删除少量销户用户的所有交易行，并允许分析师回溯上周二的报表口径。哪类组件专门解决这个需求？",
+      "options": [
+        "查询编译引擎（如 LLVM），把 SQL 直接编译为对象存储的随机写指令",
+        "R 树空间索引，按用户坐标对对象存储路径重新分区",
+        "宽列模型（如 HBase），在 Parquet 文件里面原地插入墓碑覆写单个字节",
+        "表格式层（如 Apache Iceberg 或 Databricks Delta），在不可变文件之上跟踪表的文件快照、删改与时间旅行"
+      ],
+      "answer": 3,
+      "explain": "Parquet 存储格式文件与对象存储中的对象一旦写入通常不可变，无法像普通行存表那样原地 DELETE 某一行。表格式（Iceberg / Delta）用一层文件清单与元数据协议定义了哪些不可变文件组成当前表、记录增删重写状态并天然提供时间旅行能力。",
+      "section": "sec_cloud_data_warehouses"
+    },
+    {
+      "q": "零售数仓有一张 120 列的 `fact_sales` 事实表，每天按 `date_key` 和 `product_sk` 分组汇总当月销量。采用列式存储后，在物理布局上最能“一举两得”同时加速范围裁剪和极限提高压缩率的做法是什么？",
+      "options": [
+        "把所有列各自独立按数值从小到大排序，再分别跑游程编码",
+        "先在内存用哈希索引随机打散每一列，再存入行存堆文件",
+        "以整行为单位把 `(date_key, product_sk)` 设为一二排序键，再配合位图与游程编码",
+        "把 120 列全部拼成 JSON 字符串作为宽列放进一张 HBase 表"
+      ],
+      "answer": 2,
+      "explain": "列存各列必须保持相同的行位置对应关系，绝不能各列单独排序。以整行为单位按 `date_key` 为第一排序键排序后，查特定日期范围可直接裁剪不重叠的块，同时第一排序键长串重复的日期值经游程编码可压至极小，第二排序键也保持局部聚类。",
+      "section": "sort-order-in-column-storage"
+    },
+    {
+      "q": "一家电商刚上线了带排序和游程编码压缩的列式数据仓库，业务方突然要求每 5 秒就把几条新下的订单近实时写入该表供看板查询，如果在磁盘列文件中间直接原地插单行会发生什么问题，业界通常怎么处理？",
+      "options": [
+        "原地插入单行会导致插入位置之后的所有压缩列都被迫重写，开销极高；通常借 LSM 思路先写入有序内存行存，攒批后再与磁盘列文件归并成不可变新文件",
+        "列式存储不允许存在内存缓存，必须先把整表退化成面向行堆文件才能写入",
+        "只要用位图按位与就能在压缩列中间零成本挤出空间插入新行",
+        "因为对象存储支持文件内任意字节追加，直接用 `db_set` 往每一列中间覆写即可"
+      ],
+      "answer": 0,
+      "explain": "有序、经压缩的列文件极不擅长原地单行修改，牵一发而动全身要重写后续大量压缩块。Snowflake、Vertica、Pinot、Druid 等的做法是先让写入落入面向行的有序内存缓冲，查询时同时合并内存与磁盘结果，积攒一批后异步合并成新的不可变列文件。",
+      "section": "writing-to-column-oriented-storage"
+    },
+    {
+      "q": "对比分析引擎的“查询编译”与“向量化处理”两种高效执行路线，下列关于两者共同点与差异的描述哪项正确？",
+      "options": [
+        "向量化处理使用 LLVM 动态生成机器码逐行执行，查询编译则坚持逐行解释执行",
+        "两者都追求顺序访存、紧凑内层循环避免分支预测失败并直接操作压缩数据，区别在于查询编译把 SQL 编成机器码逐行迭代，而向量化由内置解释算子按批处理一列值",
+        "只有查询编译能用上多线程，向量化处理因为依赖位图所以只能在单核运行",
+        "向量化处理只处理浮点数嵌入，查询编译只处理文本正则匹配"
+      ],
+      "answer": 1,
+      "explain": "查询编译（如借助 LLVM）为每条查询即时生成机器码做紧密的逐行迭代；向量化处理仍用固定的预定义解释算子，但一次吐入吐出一批列值并用 SIMD 等批量运算。两者实现不同，但都在顺序访存、防分支误判、并行和免解码直算压缩数据上异曲同工。",
+      "section": "sec_storage_vectorized"
+    },
+    {
+      "q": "地图搜索接口要执行 `WHERE latitude > 51.49 AND latitude < 51.51 AND longitude > -0.12 AND longitude < -0.10`，为什么把 B 树联合索引换成 R 树或空间填充曲线更合适，而到千维语义向量检索时却又要抛弃 R 树？",
+      "options": [
+        "联合索引只能单向锁定第一列范围；R 树能将二维邻近点划进同一子树实现双维收窄，但到了几百上千维空间 R 树退化失效，必须换 IVF 或 HNSW",
+        "因为 B 树联合索引不支持浮点数比较，R 树支持浮点但最多支持 32 维",
+        "因为 R 树底层没有页和树结构，本质上是一个全内存哈希表",
+        "因为高维向量只能算编辑距离，只有莱文斯坦自动机和 R 树能处理 3-gram"
+      ],
+      "answer": 0,
+      "explain": "联合索引按列顺序拼键，对同时收缩两维矩形条件无能为力；R 树、Bkd 树和空间填充曲线擅长低维多条件（如经纬度或日期温度）。但在上千维嵌入向量空间中 R 树等空间划分树不再适用，因此语义搜改用平铺遍历或 IVF、HNSW 等近似近邻图/聚类索引。",
+      "section": "sec_storage_multidimensional"
+    },
+    {
+      "q": "文档库想同时支持“搜 `红苹果` 时找出同时出现红和苹果的文章”以及“用户拼错了一个字母也能命中”，Lucene 等现代全文引擎底层靠哪两项核心结构协同实现？",
+      "options": [
+        "用游程编码位图做全表顺序扫描，配合 OLAP 多维数据集预汇总",
+        "用类似 SSTable 的倒排索引记录词项到文档 ID 列表或稀疏位图做按位与交集，并用基于字典树转换的莱文斯坦自动机匹配给定编辑距离的错拼词",
+        "把每篇文章切成 1000 维 BERT 嵌入向量放进平面索引里逐个算余弦相似度",
+        "给全文字符建一条不可变 B 树聚簇索引，同时把所有同义词写进堆文件转发指针"
+      ],
+      "answer": 1,
+      "explain": "倒排索引把词项映射到文档列表或稀疏位图，多词交集就是极快的位图按位与，且 Lucene 将词项段以类似 SSTable 的日志结构在后台合并；对于拼写容错，则把词典有限状态自动机转为莱文斯坦自动机高效筛出指定编辑距离的词项。",
+      "section": "sec_storage_full_text"
+    },
+    {
+      "q": "基于 PostgreSQL pgvector 搭建企业知识库语义搜索，数据量增长到千万级 1536 维文档向量后，使用精确的平面索引导致响应太慢。团队在启用 IVF 索引或 HNSW 索引后必须接受什么核心代价？",
+      "options": [
+        "每次查询都必须先遍历全库全部 1000 万个向量，无法调节探测精度",
+        "两种索引都会丢失全部向量的小数精度，只能存储布尔值位图",
+        "搜索结果变为近似最近邻：可能漏掉恰好跨过质心边界或未在近邻图路径上命中的最接近向量，需在召回准确度与延迟间权衡",
+        "向量索引只能处理单模态文本，无法用于图像或音频生成的多模态向量"
+      ],
+      "answer": 2,
+      "explain": "平面索引全量测距精确但太慢；IVF 按质心分区聚类只探查少数分区（调探测数 probes 权衡速度与准确），HNSW 靠多层近邻图逐层寻路下沉，两者都以提供近似结果换取亚线性检索延迟。它们对任何浮点向量通用，并不限于单模态文本。",
+      "section": "id92"
+    }
+  ],
+  "flashcards": [
+    {
+      "front": "为什么数据库通常不默认给所有列建索引？",
+      "back": "索引能大幅加快读取，但每个索引都会占用额外磁盘空间并在每次写入数据时同步更新，明显拖慢写入，因此需由开发者按实际查询模式权衡挑选。",
+      "section": "sec_storage_oltp"
+    },
+    {
+      "front": "内存哈希索引（如配合 db_set 日志）有哪四个主要局限？",
+      "back": "不回收旧日志会耗尽磁盘、哈希表未持久化导致重启全盘重建慢、全部键必须放得进内存，以及不支持高效的连续键范围扫描。",
+      "section": "sec_storage_log_structured"
+    },
+    {
+      "front": "SSTable 的“稀疏索引”为什么不需要把所有键留在内存？",
+      "back": "因为 SSTable 按键严格排序且切分成几 KB 的块，索引只需记住每个块第一个键的偏移量；查中间键时先定位前驱块再顺着块扫描几 KB 即可。",
+      "section": "the-sstable-file-format"
+    },
+    {
+      "front": "LSM 树在收到一次写入和一次删除请求时分别怎么落盘？",
+      "back": "写入先记入磁盘追加容灾日志再更新有序内存表，满几 MB 后刷盘成不可变 SSTable 并丢弃对应旧日志；删除则追加一条特殊的墓碑记录，等后台归并压实时真正丢弃旧值。",
+      "section": "constructing-and-merging-sstables"
+    },
+    {
+      "front": "为什么布隆过滤器的假阳性完全不会破坏 LSM 读取的正确性？",
+      "back": "过滤器返回“没有”时 100% 确定不在该段，可直接跳过；只有返回“有”时才可能误判，引擎随后去查稀疏索引和数据块验证，假阳性最多多做一点无用功。",
+      "section": "bloom-filters"
+    },
+    {
+      "front": "按大小分层压实和分级压实各自更适合什么负载？",
+      "back": "按大小分层把小段并进大段，适合写多读少的高写入吞吐场景，但合并需大块临时空间；分级压实将键范围分到小分段并分层增量管理，更省空间且读取更快，适合读主导场景。",
+      "section": "sec_storage_lsm_compaction"
+    },
+    {
+      "front": "B 树依靠什么机制避免拆分页崩溃留下孤儿页或半截页撕裂？",
+      "back": "任何修改 B 树页的动作，必须先写进只追加的预写式日志（WAL）并调用 fsync() 刷盘，崩溃重启后即可用 WAL 把树恢复到一致状态。",
+      "section": "sec_storage_btree_wal"
+    },
+    {
+      "front": "为什么即便是没有机械磁头的 SSD，顺序写入也比随机写入快且更耐用？",
+      "back": "闪存按 4 KiB 页读写却必须按约 512 KiB 块擦除。随机写把有效页和废页混在同块内，擦除前控制器须靠 GC 搬迁有效页，抢占写入带宽并加剧闪存磨损。",
+      "section": "sidebar_sequential"
+    },
+    {
+      "front": "什么是写放大？为什么典型负载下 LSM 树的写放大往往低于 B 树？",
+      "back": "写放大是实际落盘总字节与纯追加日志字节的比值。B 树改几个字节也常须写 WAL 加刷出整页；LSM 无需写出整页且可压缩 SSTable 块，故总写入量通常更低。",
+      "section": "write-amplification"
+    },
+    {
+      "front": "比较聚簇索引、堆文件引用和覆盖索引的值存储方式。",
+      "back": "聚簇索引把整行直接存进索引叶节点；引用式在索引存主键或指向无序堆文件的指针；覆盖索引在主行外再往索引冗余存部分热列，让部分查询免回表。",
+      "section": "sec_storage_index_heap"
+    },
+    {
+      "front": "内存数据库性能优越的真正原因是什么？",
+      "back": "并非仅仅因为免去读磁盘（OS 页缓存也能缓存磁盘热块），而是省去了把内存数据结构编码序列化为磁盘字节布局并解码的开销。",
+      "section": "sec_storage_inmemory"
+    },
+    {
+      "front": "现代云原生与开源数据湖仓库拆解出的四个独立层次分别是什么？",
+      "back": "查询引擎（如 Trino、Spark）、列存储格式（如 Parquet、ORC）、管理表清单与删改及时间旅行的表格式（如 Iceberg、Delta），以及跨表治理的数据目录（如 Polaris、Unity Catalog）。",
+      "section": "sec_cloud_data_warehouses"
+    },
+    {
+      "front": "列式存储为什么要求所有列按相同的行顺序存放，绝不能各列各自排序？",
+      "back": "因为重建表中的第 k 行依赖于从每一列取出第 k 项拼在一起，各列独立排序会彻底打乱跨列对应关系；排序必须以整行为单位进行。",
+      "section": "sort-order-in-column-storage"
+    },
+    {
+      "front": "什么是位图编码与游程编码？它们如何在列存分析中配合？",
+      "back": "低基数列按每个取值建一张每行占一位的 0/1 位图，再用游程编码记录连续 0 或 1 的长度（或用 Roaring 自适应切换）极度压缩，过滤时直接对位图做按位与或。",
+      "section": "sec_storage_column_compression"
+    },
+    {
+      "front": "宽列数据模型（如 Bigtable、HBase）为什么不属于列式存储？",
+      "back": "宽列模型只是在逻辑上允许一行拥有几千列且各行列不必相同，底层物理存储仍把同一行所有值放在一起，属于面向行存储的变体。",
+      "section": "sec_storage_column_compression"
+    },
+    {
+      "front": "分析查询执行中的“查询编译”与“向量化处理”有什么核心差别？",
+      "back": "查询编译借助 LLVM 把 SQL 编成紧凑机器码逐行过滤输出；向量化处理沿用固定解释算子，但一次处理一整批列值，两者都能减少缓存未命中并直算压缩数据。",
+      "section": "sec_storage_vectorized"
+    },
+    {
+      "front": "OLAP 多维数据集（Data Cube）的优点和根本代价是什么？",
+      "back": "优点是按预设维度提前算好 SUM/COUNT 网格，汇总查询无需扫描百万原始行即可秒回；代价是不灵活，无法临时按未纳入维度的字段切分过滤。",
+      "section": "sec_storage_materialized_views"
+    },
+    {
+      "front": "为什么（latitude, longitude）联合索引无法高效回答地图矩形窗口查询？",
+      "back": "联合索引只按先纬度后经度的一维拼接序排列，只能收窄纬度区间却要把南北全经度扫遍，无法同时约束两维；需改用空间填充曲线或 R 树等多维空间索引。",
+      "section": "sec_storage_multidimensional"
+    },
+    {
+      "front": "倒排索引和莱文斯坦自动机在全文检索里分别负责什么？",
+      "back": "倒排索引以词项为键映射包含它的文档列表或位图，通过按位与匹配多词；莱文斯坦自动机由词典字典树转换而来，用于高效查找给定编辑距离内的错拼词。",
+      "section": "sec_storage_full_text"
+    },
+    {
+      "front": "为什么高维向量索引不直接用 R 树，而是用平面、IVF 或 HNSW？",
+      "back": "向量嵌入常有上千维，空间划分树 R 树在高维下性能彻底退化；平面索引精确遍历但慢，IVF 聚质心限缩探查区、HNSW 建多层近邻图逐层逼近，均以近似换高吞吐。",
+      "section": "id92"
+    }
+  ],
+  "systems": [
+    { "name": "RocksDB / Cassandra / ScyllaDB / HBase", "role": "受 Bigtable 启发的代表性 LSM 树存储引擎与数据库，分别提供可调的分级或按大小分层压实策略" },
+    { "name": "SlateDB / Delta Lake / Apache Iceberg", "role": "基于对象存储构建的不可变文件引擎与开放表格式，解决列文件之上的删改、模式、时间旅行与事务管理" },
+    { "name": "PostgreSQL / MySQL (InnoDB) / SQL Server", "role": "以 B 树（及 WAL）为核心索引的主流关系型数据库，展示聚簇索引、堆文件与覆盖索引等不同值存储策略" },
+    { "name": "SQLite / LMDB / DuckDB / KùzuDB", "role": "代表性嵌入式存储引擎，分别覆盖本地关系存储、写时复制 B 树、分析列存与嵌入式图查询场景" },
+    { "name": "Redis / Memcached / VoltDB / SingleStore / RAMCloud", "role": "从纯缓存到强持久化日志结构、关系模型的各类内存数据库，其中 SingleStore 也用于 HTAP 与编译执行" },
+    { "name": "Snowflake / BigQuery / Redshift / Trino / Spark", "role": "存算分离的云数仓与开源查询/执行引擎，借助对象存储与列式文件实现弹性并行分析" },
+    { "name": "Parquet / ORC / Lance / Nimble / Apache Arrow", "role": "主流磁盘列存储文件格式与内存零拷贝列式分析格式，支持文档嵌套条带化与高效列压缩" },
+    { "name": "Vertica / Apache Pinot / Apache Druid / Materialize", "role": "采用内存行写缓冲配列存归并的分析数据库、OLAP 聚合引擎以及专职维护物化视图的增量引擎" },
+    { "name": "Lucene (Elasticsearch / Solr) / PostGIS / pgvector / Faiss", "role": "分别代表基于不可变段合并的全文倒排索引、R 树地理空间索引，以及支持 IVF 与 HNSW 的向量近邻检索库" }
+  ],
+  "demoIdeas": [
+    {
+      "title": "LSM 树写入、压实与布隆过滤器透视动画",
+      "section": "constructing-and-merging-sstables",
+      "description": "让用户连续点击写入、覆盖更新或删除键值对（生成墓碑），观察数据进入内存表和 WAL、满阈值刷成不可变 SSTable 并生成布隆过滤器位图，随后触发按大小分层或分级压实归并，最后输入一个存在或不存在的键，高亮展示布隆过滤器跳过段的次数和假阳性校验流程。"
+    },
+    {
+      "title": "B 树页分裂与 WAL 崩溃恢复交互步进器",
+      "section": "sec_storage_b_trees",
+      "description": "展示一棵固定页容量的 B 树和旁边的 WAL 追加日志。用户插入边界键触发叶页和父页一分为二（对应图 4-6），可以随时点击“在此瞬间断电崩溃”，对比有无预先落盘 WAL 时重启恢复的结果差异（是否产生孤儿页或撕裂页）。"
+    },
+    {
+      "title": "行存 vs 列存 + 位图游程编码 I/O 对比实验台",
+      "section": "sec_storage_column_compression",
+      "description": "展示同一张 100 列的简化零售事实表：左边是按行连续排布的字节流，右边是拆分后的各列加 0/1 位图与游程编码。让用户输入 `WHERE product_sk = 30 AND store_sk = 3` 或切换第一排序键，实时统计两边需要从磁盘加载的字节数和位图按位与运算过程。"
+    }
+  ]
+}

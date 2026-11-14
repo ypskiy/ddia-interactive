@@ -1,0 +1,1244 @@
+{
+  "id": "ch10",
+  "num": 10,
+  "part": "II",
+  "title": "一致性与共识",
+  "titleEn": "Consistency and Consensus",
+  "tagline": "用线性一致性定义强一致，靠共识算法与协调服务实现容错",
+  "coreQuestions": [
+    "“强一致性”在工程上如何精确定义，它和事务隔离里的可串行化有什么区别？",
+    "既然满足 w + r > n 仲裁条件，为什么无主复制在并发和网络波动下依然不线性一致？",
+    "逻辑时钟（Lamport 时钟、HLC）能给事件排全序，为什么仍不能代替线性一致 ID 生成器或分布式锁？",
+    "共识算法如何打破“选领导者需要共识、达成共识又需要领导者”的死结，代价是什么，协调服务又该怎么用？"
+  ],
+  "summary": "本章探讨容错系统里的强一致性。首先用线性一致性给出精确目标：让多副本系统表现得像只有一份数据，并区分它与事务可串行化的差异，点出唯一性约束和跨通道依赖为何需要它，以及网络波动下的可用性与延迟代价。接着比较分布式 ID 方案与逻辑时钟，说明 Lamport 和混合逻辑时钟虽能保因果序，却拦不住未通信节点间的越序，也做不成容错锁。最后揭示单值共识、CAS、全序广播与原子提交彼此等价，主流共识算法靠纪元编号与重叠法定人数投票实现安全的自动切主，并介绍协调服务的落地方式。",
+  "takeaways": [
+    "线性一致性是单对象的新鲜度保证：一个值一旦被写入或读到，之后所有读都必须看到它或更新的值；它与管多对象事务的可串行化是两个独立维度。",
+    "锁与领导者选举、硬性唯一性约束以及跨通道时序依赖（如先写文件存储再发消息队列）都需要线性一致性来避免竞态。",
+    "Dynamo 风格的无主仲裁即使满足 w + r > n，在网络延迟不定或采用基于日历时钟的 LWW 时，依然不满足线性一致性，更实现不了 CAS。",
+    "放弃线性一致性往往不是为了应对网络分区（CAP 仅覆盖极窄场景），而是为了日常性能：理论证明线性一致读写的延迟下限与网络延迟不确定性成正比。",
+    "Lamport 时钟和混合逻辑时钟能生成紧凑且与因果一致的全序时间戳，但只对见过的事件排序，无法保证未通信节点间的顺序，也无法独立实现容错锁。",
+    "单值共识、容错 CAS、共享日志（全序广播）和原子提交在理论上彼此等价；工程上 Raft、Multi-Paxos 和 Zab 普遍以共享日志为核心接口。",
+    "共识算法用递增的纪元编号和两轮重叠的法定人数投票打破“选主需要共识”的困局，保证任何时刻只有最高纪元的领导者能写日志且切主不丢数据。",
+    "共识要求严格多数节点存活且每次写与线性一致读都需跨节点投票，节点越多反而越慢；协调服务把共识外包给 3 到 5 个专用节点来服务大集群。"
+  ],
+  "sections": [
+    {
+      "id": "sec_consistency_linearizability",
+      "gist": "线性一致性让多副本系统表现得像只有一份数据，提供原子新鲜度保证。",
+      "points": [
+        "强一致性常被含糊使用，线性一致性（也叫原子一致性、即时一致性或外部一致性）把它精确化为“看起来只有一份数据”。",
+        "核心是新鲜度保证：某个客户端写入成功后，后续所有客户端读到的都必须是最新值，不能退回陈旧副本。",
+        "体育比分例子里，Bryce 听见 Aaliyah 喊出胜方后再刷新却看到比赛未结束，说明副本落后导致系统不线性一致。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_consistency_lin_definition",
+      "gist": "操作在起止间某瞬原子生效且时间线不能倒退；它与可串行化分管不同维度。",
+      "points": [
+        "客户端只能观测请求的发出与响应时刻，线性一致要求写操作在起止之间某瞬间原子生效，一旦有人读到新值，后续所有读都必须返回新值。",
+        "给 read、write 和 cas 标出原子生效时刻并连成合法序列时，连线只能沿时间从左向右推进，不能倒退读旧值。",
+        "可串行化管多对象事务隔离（允许读旧值），线性一致性管单对象新鲜度（防不住跨对象写偏差）；两者兼备才是严格可串行化（strong-1SR）。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_consistency_linearizability_usage",
+      "gist": "体育比分延迟几秒无伤大雅，但在少数关键协调场景里线性一致性是正确前提。",
+      "points": [
+        "普通读取容忍几秒陈旧通常没问题，系统不必处处追求昂贵的线性一致性。",
+        "只有当多节点互斥决策、写时硬性校验或存在系统外通信通道时，线性一致性才成为正确运行的前提。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "locking-and-leader-election",
+      "gist": "单主选主与分布式锁必须线性一致，绝不能让两个节点同时拿到同一租约。",
+      "points": [
+        "基于租约的领导者选举和分布式锁必须保证只有一个赢家，否则就会出现破坏数据的脑裂。",
+        "ZooKeeper、etcd 与 Curator 靠共识算法提供线性一致的存储基础（注：ZooKeeper 默认读可能陈旧，etcd v3 默认线性一致读）。",
+        "Oracle RAC 在细粒度磁盘页锁上直接依赖线性一致锁，甚至为此专门配备高速集群互连网络。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_consistency_uniqueness",
+      "gist": "写入时强制执行用户名、余额、库存或座位唯一性，需要全节点认可的最新值。",
+      "points": [
+        "注册唯一用户名或创建同路径文件，本质上相当于给名字加锁或执行原子比较并设置，并发请求必须有一个明确报错。",
+        "余额不为负、库存不超卖和座位不重订，都依赖所有节点共同认可的唯一最新状态。",
+        "部分业务可用事后改签补偿放宽约束，而外键或属性约束也不必依赖线性一致性，但硬性唯一约束必须有它。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "cross-channel-timing-dependencies",
+      "gist": "两组件间存在存储与消息两条通信通道时，缺失线性一致性会引发时序竞态。",
+      "points": [
+        "Web 服务器先把视频写入文件存储再发转码指令到消息队列，如果消息队列比存储复制更快且存储不线性一致，转码器会读到旧文件或空文件。",
+        "移动应用收到推送通知后立即拉取服务器数据，落到落后副本也会看到通知指向的内容尚未出现。",
+        "当额外通道受你控制时，可用类似读己之写的方案绕开，但系统会更复杂，线性一致性最直观省心。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_consistency_implementing_linearizable",
+      "gist": "单主与共识算法可实现线性一致，多主不能，无主仲裁通常也做不到。",
+      "points": [
+        "真只存单份数据无法容错；单主复制把读写都交给主库通常可以线性一致，前提是主库没有误判自己仍在位且未异步丢数据。",
+        "单主数据库按分片各自独立线性一致没有问题，多主复制因多点并发写入和异步冲突解决注定不线性一致。",
+        "Zab、Raft 等共识算法专门防脑裂，但读取前同样要确认当前仍是领导者，否则刚切换主库时仍可能返回旧值。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_consistency_quorum_linearizable",
+      "gist": "网络延迟不定时，满足 w + r > n 的无主仲裁读写依然可能违反线性一致性。",
+      "points": [
+        "在 n=3、w=3、r=2 的并发写入期间，A 先读到新值 1，随后开始的 B 从另两个节点读回旧值 0，直接违反线性一致性。",
+        "要补救必须让读方等待同步读修复完成、写方先读最大时间戳再写入，Riak 嫌慢不做，Cassandra 因用日历时钟 LWW 仍不线性一致。",
+        "即便补全了线性一致的普通读写，仲裁协议依然做不出线性一致的 CAS，后者必须靠共识。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_linearizability_cost",
+      "gist": "跨地区断网时，多主各自照常可用，单主下的线性一致读写只能在孤立区停摆。",
+      "points": [
+        "网络分区把两个数据中心隔开时，多主副本各自接本地写入，等网络恢复后再异步交换冲突合并。",
+        "单主配置下领导者只在一个地区，断开的追随者地区连不上主库，既不能写也不能执行线性一致读，只能停摆或接受旧数据。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "the-cap-theorem",
+      "gist": "分区时必须在一致性（线性一致）与可用性间二选一，但 CAP 框架过窄易误导。",
+      "points": [
+        "网络分区是躲不掉的故障而非选项，准确表述是“分区发生时，要么线性一致（CP），要么可用（AP）”，正常期两者兼得。",
+        "CAP 历史上推动工程师跳出共享存储、转向无共享架构和 NoSQL，但形式化定义极窄（只考虑单模型和占 Google 事故不到 8% 的网络分区）。",
+        "CAP 的“可用性”定义反直觉，很多系统既非 CP 也非 AP；PACELC 补充了正常期在延迟（L）与一致性（C）间的权衡，却继承了相同概念毛病。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "linearizability-and-network-delays",
+      "gist": "线性一致性平时就很慢，理论证明其延迟下限与网络延迟不确定性成正比。",
+      "points": [
+        "现代多核 CPU 的内存都不满足线性一致性，靠核内缓存异步写回主存提速，只有插入内存屏障才强制同步；放弃它是为了性能而非防分区。",
+        "不提供线性一致性的分布式数据库大多同样是为了日常吞吐与低延迟。",
+        "Attiya 和 Welch 证明任何线性一致读写算法耗时都绕不开网络延迟抖动，不存在更快的通用线性一致算法。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_consistency_logical",
+      "gist": "单节点自增线性一致却难容错跨区，分片、预分块、UUID 和时间戳各有顺序缺陷。",
+      "points": [
+        "单节点自增计数器靠原子“获取并增加”实现，简单紧凑且线性一致，但存在单点故障、跨区往返慢和高并发瓶颈。",
+        "分片奇偶/位段发号和预分配 ID 块无法保证跨节点大小与时间顺序一致；第 4 版 UUID 本地无协调生成但占用 128 位且完全随机。",
+        "把 NTP 日历时间戳放高位配序列号或随机数（UUID v7、Snowflake、ULID）只有近似顺序，仍会受时钟偏差和跳变打乱。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_consistency_timestamps",
+      "gist": "逻辑时钟不数秒数而数事件次数，能以几字节代价给出与因果关系一致的全序。",
+      "points": [
+        "物理时钟硬件数秒数，逻辑时钟算法数事件发生次数，不能回答几点几分，但能比较先后。",
+        "逻辑时钟旨在同时满足三点：紧凑唯一、任意两个值构成全序、排序严格符合“先发生”因果关系。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "lamport-timestamps",
+      "gist": "用（计数器, 节点 ID）二元组，靠随消息传递把本地计数器推高来维持因果序。",
+      "points": [
+        "每个节点维护自增计数器，输出二元组（计数器, 节点 ID），再按先比计数器、后比节点 ID 字典序定全局顺序。",
+        "节点生成戳前本地加一，看到外部消息里更大的计数器时把本地计数器推平到对方高度，从而把因果链传递下去。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "hybrid-logical-clocks",
+      "gist": "混合逻辑时钟融合日历时间与 Lamport 推进，既可按日期检索又保单调因果序。",
+      "points": [
+        "纯 Lamport 时间戳查不了某天发的消息，且互不通信的节点计数器可能差很远。",
+        "混合逻辑时钟（HLC）以物理时钟微秒为基底，像 Lamport 一样随消息推进并在每次取戳时单调递增，避免 NTP 回拨并贴近真实时间。",
+        "CockroachDB 采用 HLC 生成既能近似按日期用、又保持先发生序的事务时间戳，且不需要原子钟等专用硬件。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "lamporthybrid-logical-clocks-vs-vector-clocks",
+      "gist": "Lamport 与 HLC 适合生成事务号，却分不清两事件是因果还是并发。",
+      "points": [
+        "用 Lamport 时钟或 HLC 生成 MVCC 事务 ID，可以确保读取快照与因果顺序一致。",
+        "它们会给并发事件武断排出先后，只有计数器相同时才能看出并发；真要可靠检测并发必须改用空间开销大得多的向量时钟。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_consistency_linearizable_id",
+      "gist": "Lamport 时钟管不到未通信的节点，跨库跨端连续操作仍可能拿到倒挂的 ID。",
+      "points": [
+        "用户先在笔记本把账号设为私密、再用手机上传照片（图 10-10），若两库用独立逻辑时钟且未通信，照片时间戳可能更小而被访客快照看到。",
+        "应用端记录最近时间戳跨设备也难起作用，最稳妥的做法是统一用线性一致 ID 生成器确保后发的动作拿到更大号。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "implementing-a-linearizable-id-generator",
+      "gist": "可用带批量预留复制的单主时间戳预言机，或 Spanner 的时钟置信区间等待。",
+      "points": [
+        "TiDB/TiKV 的时间戳预言机用单主持久化加复制发号，靠提前批量预留号段分摊写盘与复制开销（崩溃只跳号不重号）。",
+        "这类生成器很难分片或跨多地多活部署，但发号逻辑极轻，单节点足以扛住极高吞吐。",
+        "Google Spanner 靠高精物理时钟给出置信区间并等区间彻底过去，不用跨节点通信就能跨区产出线性一致时间戳。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "enforcing-constraints-using-logical-clocks",
+      "gist": "即便有线性一致的 ID，节点仍无法确定失联节点手里有没有更小的时间戳，做不了锁。",
+      "points": [
+        "给抢锁请求打上逻辑或线性一致时间戳并选最小值，只能保证之后不再冒出更小号。",
+        "节点必须收到全部可能发号节点的消息才敢确认自己是最小的，只要有一个节点挂掉或断网全系统就会卡死，因此容错锁必须靠共识。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_consistency_consensus",
+      "gist": "避免脑裂、容错发号与分布式 CAS 归根结底都是共识难题，需靠超时绕过 FLP。",
+      "points": [
+        "单机极简的问题加上容错全汇聚为共识，主流非拜占庭算法有 VSR、Paxos、Raft 和 Zab，不假定节点恶意撒谎。",
+        "容忍少于三分之一恶意节点的拜占庭容错（BFT）共识多用于区块链，不在本书讨论范围内。",
+        "FLP 结果证明异步确定性算法无法保证每次都终止，但只要允许用超时怀疑失效或引入随机性，工程上就能稳定达成共识。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_consistency_faces",
+      "gist": "单值共识、全序广播共享日志与原子提交表面不同，在理论上却完全彼此等价。",
+      "points": [
+        "单值共识/原子 CAS、仅追加共享日志（全序广播）和分布式事务原子提交都是共识的不同面孔。",
+        "它们具有深刻的等价性：任一问题的有效解法都能系统性地转换为其他几个问题的解法。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "single-value-consensus",
+      "gist": "多节点对单个提议值达成最终决定，需满足一致同意、完整性、有效性及多数派终止。",
+      "points": [
+        "模型由提议与决定组成，四条核心属性是：一致同意、完整性、有效性（三项安全属性）以及终止（活性属性）。",
+        "难点全在容错：必须假设节点可能被山体滑坡永久摧毁不再恢复，不能靠硬编码独裁者。",
+        "任何共识算法都要求严格多数节点存活才能保证终止；哪怕多数派失联卡住，安全属性也绝不被破坏。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "compare-and-set-as-consensus",
+      "gist": "容错线性一致 CAS 与共识完全等价，而仅有线性一致读写寄存器解决不了共识。",
+      "points": [
+        "预期为空的容错 CAS 天然能从多个并发提议里选出唯一决定；反之可用共识为相同预期值的 CAS 裁定唯一胜者。",
+        "对象存储的条件写入就是分布式 CAS 的常见落地形式。",
+        "对照 FLP 与无主仲裁可知：线性一致读写寄存器能在异步模型实现，共识却不能，所以仅有读写寄存器做不出共识。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_consistency_shared_logs",
+      "gist": "共享日志即全序广播，所有节点以完全一致的顺序交付追加条目，与共识相互转化。",
+      "points": [
+        "共享日志（全序广播）必须满足最终追加、可靠交付、仅追加、一致性和有效性五条要求。",
+        "取第一条交付的日志条目即可决定单值共识；反过来给日志每个未来槽位各跑一次共识按序追加就能构成共享日志。",
+        "没有自动故障切换的单主复制虽能维护复制日志，但主库一挂即停止交付，不满足活性。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "fetch-and-add-as-consensus",
+      "gist": "获取并增加虽可线性一致发号，但共识数为 2，最多只解决两个节点间的共识。",
+      "points": [
+        "CAS 可以直接模拟获取并增加，所以共识一定能实现获取并增加。",
+        "用获取并增加选出拿到 0 的胜者时，若胜者在通知大家前崩溃，其余节点只知自己输了却不知谁赢且不能重选，共识卡死。",
+        "只有确定提议者不超过 2 个时双方先交换提议再取号才能决胜，故获取并增加的共识数为 2，而 CAS 与共享日志共识数为 ∞。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "atomic-commitment-as-consensus",
+      "gist": "原子提交比普通共识多了“一票否决必须中止”的要求，但两者依然可以相互归约。",
+      "points": [
+        "原子提交要求一致同意、完整性、有效性（有一票中止就必须中止）、非平凡性（全同意且无超时必须提交）和终止。",
+        "节点互发投票后把结论喂给共识提议即可用共识实现原子提交；反之在法定人数节点上跑单键 CAS 事务就能用原子提交解决共识。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_consistency_total_order",
+      "gist": "主流共识系统多以共享日志为核心接口，如 Raft 与 Multi-Paxos。",
+      "points": [
+        "Raft、VSR 和 Zab 直接提供共享日志；单值 Paxos 实战中也普遍扩展为 Multi-Paxos 交付共享日志。",
+        "把日志按严格全局顺序分发给所有节点，最契合数据库复制与事件驱动系统的需要。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_consistency_smr",
+      "gist": "各副本按同序确定性执行共享日志即状态机复制，也能拼出 CAS、发号与栅栏令牌。",
+      "points": [
+        "每条日志代表一次确定性写入或存储过程事务，所有副本按相同顺序执行即得到状态机复制和可串行化保证。",
+        "强一致分片库通常每个分片一条日志来换取横向扩展，但跨分片一致快照和事务仍需额外协调。",
+        "在共享日志里记增量可做原子获取并增加，对日志位置编号即可产出栅栏令牌（如 ZooKeeper 的 zxid）。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "from-single-leader-replication-to-consensus",
+      "gist": "共识不保全局永远只有一个主，而靠递增纪元编号和两轮重叠投票保每个纪元唯一主。",
+      "points": [
+        "为打破“选主需要共识”的死结，共识引入递增的纪元编号（ballot/view/term number），只保证每个纪元内领导者唯一，冲突时高纪元胜出。",
+        "第一轮投票选出新主，第二轮主库追加每条日志前向法定人数收票确认没有更高纪元；两轮法定人数必须重叠（至少共用一个节点）。",
+        "这两轮投票看似像 2PC 实则完全不同：共识允许任何节点触发且只需法定人数同意，2PC 只有协调者可发起且需全员同意。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "subtleties-of-consensus",
+      "gist": "切主不能丢已确认日志，线性一致读也需法定人数确认，动态增删节点需重新配置。",
+      "points": [
+        "新主必须拥有旧主已提交的所有日志：Raft 限制仅日志够新的节点能参选，Paxos 允许任意节点当选但必须先从他处补齐日志。",
+        "开启 Kafka 非同步副本选举或异步切主虽提速恢复，却破坏共识前提，故障下易丢数据；etcd 等做线性一致读也必须过法定人数确认领导权。",
+        "经典算法假定成员集固定，现实集群扩缩容或跨区迁移需要共识算法提供的重新配置（reconfiguration）扩展。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "pros-and-cons-of-consensus",
+      "gist": "共识即做对的单主复制，但依赖多数派、无法靠加节点提速且对超时和弱链路敏感。",
+      "points": [
+        "共识让单主复制拥有不丢已提交写入、不脑裂的自动切主；反之带自动切主却不用经过验证共识算法的系统多半不安全。",
+        "容忍 f 个节点故障至少要 2f+1 个节点；每次操作同步多数导致节点越多越慢，网络分区下少数派一侧只能阻塞。",
+        "跨地域延迟抖动下超时极难调优，且 Raft 在整网正常仅单条链路抖动时仍可能因反复抢选而活锁，无共识的高可用只能选多主或无主。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_consistency_coordination",
+      "gist": "协调服务把共识与租约、栅栏令牌、心跳检测和变更通知打包在一起。",
+      "points": [
+        "ZooKeeper、etcd 与 Consul 仿照 Google Chubby，只存少量放得进内存的协调元数据，用共识多副本容错。",
+        "它们把原子 CAS 锁租约、单调栅栏号（zxid/revision）、基于长会话心跳的临时节点故障检测与键变更推送通知组合在一起。",
+        "虽然配置管理本身不需要共识，但若已在运行协调服务，顺便用它的变更通知下发超时或线程池参数十分便利。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "allocating-work-to-nodes",
+      "gist": "协调服务仅用 3 到 5 个节点跑共识，替大规模集群搞定选主与分片分配。",
+      "points": [
+        "组合原子操作、临时节点和通知机制（或借助 Apache Curator 封装）可实现无人工干预的自动接管和分片再平衡。",
+        "把共识外包给 3 到 5 个专用协调节点，避免让数千个数据分片直接跑共识导致性能崩溃。",
+        "协调服务只管几分钟或几小时才变一次的归属元数据，每秒高频变化的状态应交给常规数据库或 BookKeeper。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "service-discovery",
+      "gist": "服务发现用协调服务很顺手，但往往更重可用性与低延迟，可加缓存或观察者节点。",
+      "points": [
+        "云上实例 IP 频繁创建销毁，借助协调服务的临时节点和变更通知做服务注册表十分直观，且本就与选主状态同源。",
+        "服务发现挂掉会导致全站停摆，高可用和低延迟通常比线性一致更重要，多层 DNS 缓存往往比强一致读取更稳妥。",
+        "ZooKeeper 提供不参与投票的观察者（observer）副本，牺牲读取线性一致性以换取断网时的可用性与更高读吞吐。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "summary",
+      "gist": "线性一致性与共识守住强一致与不丢数底线，但并非所有场景都需要付出其代价。",
+      "points": [
+        "线性一致性直观易懂但跨网延迟高；逻辑时钟和 HLC 保证因果序却弱于线性一致，且实现不了容错锁。",
+        "单值共识、CAS、共享日志和原子提交彼此等价；共识算法靠纪元与多数派投票把自动切主做对，并由协调服务封装服务应用。",
+        "不需要线性一致性与全局强一致决定时，应以无主或多主复制配合逻辑时钟换取更高可用性与更低延迟。"
+      ],
+      "importance": 3
+    }
+  ],
+  "concepts": [
+    {
+      "id": "linearizability",
+      "name": "线性一致性",
+      "en": "Linearizability",
+      "aliases": ["原子一致性", "强一致性", "即时一致性", "外部一致性"],
+      "def": "让多副本数据看起来只有一份、所有读写和 CAS 在起止间某瞬原子生效且全系统可见最新值的一致性模型。",
+      "detail": "它本质上是单对象的新鲜度保证：一旦某个客户端写入成功或读到新值，之后开始的任意读取都必须看到该新值或更新的值，绝不能倒退读旧副本。实现线性一致通常需要单主路由、共识算法或带同步读修复的特殊改造，且延迟下限受限于网络延迟抖动。",
+      "section": "sec_consistency_linearizability",
+      "importance": 3,
+      "systems": ["ZooKeeper", "etcd", "Google Spanner", "Oracle RAC"]
+    },
+    {
+      "id": "strict-serializability",
+      "name": "严格可串行化",
+      "en": "Strict Serializability",
+      "aliases": ["strong-1SR", "强单副本可串行化"],
+      "def": "同时满足可串行化事务隔离和线性一致性实时新鲜度保证的最强组合模型。",
+      "detail": "普通可串行化只保证多对象事务等效于某种串行顺序，并不阻止事务读到稍早的陈旧快照；严格可串行化进一步要求这个串行顺序与实际发生的先后时间一致。单节点库天然具备，分布式环境下则需高昂的跨事务时间协调（如 CockroachDB 只做到可串行化而未做到严格可串行化）。",
+      "section": "sec_consistency_lin_definition",
+      "importance": 2,
+      "systems": ["Google Spanner"]
+    },
+    {
+      "id": "uniqueness-constraint",
+      "name": "唯一性约束",
+      "en": "Uniqueness Constraint",
+      "aliases": ["硬性唯一约束"],
+      "def": "确保数据库中某键值（如用户名、邮箱或文件路径）在任意时刻只对应唯一记录并拒绝并发重复创建的规则。",
+      "detail": "若要在写入瞬间硬性拦截冲突（两人同时抢注同一用户名必须有一人报错），本质等价于给该名字加锁或执行原子 CAS，必须依赖线性一致性认可同一份最新状态。若业务能接受事后改签补偿（如超售机票），则可放宽一致性要求。",
+      "section": "sec_consistency_uniqueness",
+      "importance": 2,
+      "systems": []
+    },
+    {
+      "id": "cross-channel-timing-dependency",
+      "name": "跨通道时序依赖",
+      "en": "Cross-Channel Timing Dependency",
+      "aliases": ["双通道竞态"],
+      "def": "两个组件通过主数据存储以外的第二条通道（如消息队列或人工喊话）传递信号时产生的时序顺序要求。",
+      "detail": "例如 Web 服务器先把视频写入对象或文件存储，再通过消息队列通知转码器读取；或者手机收到推送通知后立刻拉取服务器数据。如果主存储缺乏线性一致的新鲜度保证，另一条较快的通道就会触发读到旧数据或找不到数据的竞态条件。",
+      "section": "cross-channel-timing-dependencies",
+      "importance": 2,
+      "systems": []
+    },
+    {
+      "id": "cap-theorem",
+      "name": "CAP 定理",
+      "en": "CAP Theorem",
+      "aliases": ["Brewer 定理"],
+      "def": "指出网络分区发生时，分布式系统必须在维持线性一致性（CP）与保持可用性（AP）之间作出取舍的经典结论。",
+      "detail": "2000 年由 Eric Brewer 提出，历史上推动了无共享数据库与 NoSQL 的兴起。常见“三选二”说法具有误导性，因为网络分区是不可避免的故障而非选项；形式化 CAP 只讨论线性一致性和极窄的可用性定义，也未涵括网络延迟与节点故障，对现代工程设计直接指导有限。",
+      "section": "the-cap-theorem",
+      "importance": 3,
+      "systems": []
+    },
+    {
+      "id": "pacelc",
+      "name": "PACELC 原则",
+      "en": "PACELC Theorem",
+      "aliases": ["PACELC"],
+      "def": "补充 CAP 的权衡框架：分区（P）时在可用性 A 与一致性 C 间选，正常（E）时在延迟 L 与 C 间选。",
+      "detail": "该原则点出了一个重要现实：即便网络没有发生分区，许多分布式系统也会为了降低正常情况下的请求延迟而放弃线性一致性。但它沿用了 CAP 对一致性和可用性的狭隘反直觉定义，同样在精细系统设计中被更严谨的理论取代。",
+      "section": "the-cap-theorem",
+      "importance": 1,
+      "systems": []
+    },
+    {
+      "id": "memory-barrier",
+      "name": "内存屏障",
+      "en": "Memory Barrier",
+      "aliases": ["内存栅栏", "memory fence"],
+      "def": "强制多核 CPU 将核心本地缓存与存储缓冲区的修改刷新同步，从而让其他 CPU 核看见最新写入的指令。",
+      "detail": "现代多核处理器的内存模型为了追求极致访存性能，默认让各核心先读写私有缓存并异步写回主存，因而不满足线性一致性。这说明放弃线性一致性有时纯粹为了常规性能，哪怕在同一台机器里通信几乎绝对可靠也一样。",
+      "section": "linearizability-and-network-delays",
+      "importance": 1,
+      "systems": []
+    },
+    {
+      "id": "id-generator",
+      "name": "ID 生成器",
+      "en": "ID Generator",
+      "aliases": ["唯一 ID 生成器"],
+      "def": "在创建数据库记录或消息时为其分配唯一主键标识的组件或算法。",
+      "detail": "单节点自增计数器能以 64 位紧凑空间生成线性一致且反映创建顺序的 ID，但存在单点故障、跨区往返延迟与写入瓶颈。分布式替代方案（分片位段、预分块、随机 UUID、Snowflake/UUID v7 时间戳等）虽然去掉了单点协调，却在严格顺序保证上明显退化。",
+      "section": "sec_consistency_logical",
+      "importance": 2,
+      "systems": ["Twitter Snowflake", "MongoDB ObjectID", "TiKV"]
+    },
+    {
+      "id": "fetch-and-add",
+      "name": "获取并增加",
+      "en": "Fetch-and-Add",
+      "aliases": ["fetch-and-add"],
+      "def": "以原子方式将计数器加上指定数值并把递增前的旧值返回给调用者的原语操作。",
+      "detail": "它是单节点自增 ID 生成器的核心原语，也可通过原子 CAS 循环重试来实现。在容错分布式环境下，获取并增加的共识数为 2：当提议者不超过两个时可用来解决共识，一旦扩展到三个以上节点，胜者在广播前崩溃就会导致全局无限卡死。",
+      "section": "sec_consistency_logical",
+      "importance": 2,
+      "systems": []
+    },
+    {
+      "id": "logical-clock",
+      "name": "逻辑时钟",
+      "en": "Logical Clock",
+      "aliases": [],
+      "def": "不依赖硬件计时而通过算法统计事件发生次数，从而为分布式事件排定因果序的机制。",
+      "detail": "不同于数流逝秒数的物理时钟，逻辑时间戳不告诉你具体几点，却能在几字节空间内建立任意两个事件可比的全序，并保证“先发生”的事件拿到更小时间戳。代表算法包括 Lamport 时钟、混合逻辑时钟（HLC）和向量时钟，但它们本身都做不成容错分布式锁。",
+      "section": "sec_consistency_timestamps",
+      "importance": 3,
+      "systems": ["CockroachDB"]
+    },
+    {
+      "id": "total-order",
+      "name": "全序",
+      "en": "Total Order",
+      "aliases": ["全局全序"],
+      "def": "集合中任意两个不同元素都能分出明确先后大小、不存在无法比较元素的排序关系。",
+      "detail": "线性一致操作和逻辑时钟生成的戳都能构成全序，例如 Lamport 时间戳利用“先比计数器、再比节点 ID 字典序”打破并发平局，共享日志则让所有节点按唯一全序交付全部条目。与之相对的是偏序，偏序允许并发事件之间不规定先后。",
+      "section": "sec_consistency_timestamps",
+      "importance": 3,
+      "systems": []
+    },
+    {
+      "id": "causality",
+      "name": "因果关系",
+      "en": "Causality",
+      "aliases": ["先发生关系顺序"],
+      "def": "事件之间由“先发生（happens-before）”依赖确立的逻辑顺序，例如回复必须晚于原消息。",
+      "detail": "若事件 A 触发或影响了事件 B，A 与 B 就存在因果关系；一致的系统顺序绝不能让果排在因之前。Lamport 时钟和混合逻辑时钟能确保 A 先于 B 时 A 的时间戳一定更小，但并发写入由于彼此没有因果联系，算法只能任意排出一种合法先后。",
+      "section": "sec_consistency_timestamps",
+      "importance": 3,
+      "systems": []
+    },
+    {
+      "id": "lamport-timestamp",
+      "name": "Lamport 时间戳",
+      "en": "Lamport Timestamp",
+      "aliases": ["Lamport 时钟"],
+      "def": "由（计数器, 节点 ID）二元组构成、随节点通信推进计数器以保因果全序的逻辑时钟。",
+      "detail": "1978 年由 Leslie Lamport 提出。节点生成戳前本地计数器加一；收到外界带更大计数器的消息时，先把本地计数器推到对方高度。它紧凑唯一且严格服从因果序，但脱离物理日期、对未通信节点无跨通道排序保证，且单凭两枚戳分不清并发还是先后。",
+      "section": "lamport-timestamps",
+      "importance": 3,
+      "systems": []
+    },
+    {
+      "id": "hybrid-logical-clock",
+      "name": "混合逻辑时钟",
+      "en": "Hybrid Logical Clock",
+      "aliases": ["HLC"],
+      "def": "结合物理日历时间戳与 Lamport 推进逻辑，既能近似对应现实时间又保持因果全序的时钟。",
+      "detail": "以节点 NTP 同步的物理微秒值为基础，像 Lamport 时钟一样在看见更高外部时间戳时向前推进，并在每次发戳时保证单调递增（哪怕底层物理钟向后跳变）。CockroachDB 用它生成 MVCC 事务时间戳，无需专用原子钟硬件，但仍非线性一致。",
+      "section": "hybrid-logical-clocks",
+      "importance": 2,
+      "systems": ["CockroachDB"]
+    },
+    {
+      "id": "vector-clock",
+      "name": "向量时钟",
+      "en": "Vector Clock",
+      "aliases": [],
+      "def": "为系统里每个节点各维护一个独立计数器的逻辑时钟结构，能精确区分并发与因果先后。",
+      "detail": "Lamport 时钟和 HLC 强行把所有事件压成单值全序，拿到两个不同计数器的时间戳通常看不出它们是否并发；向量时钟通过比较各分量向量的偏序关系即可准确检测并发创建。代价是时间戳体积随节点数增长而变大得多。",
+      "section": "lamporthybrid-logical-clocks-vs-vector-clocks",
+      "importance": 2,
+      "systems": []
+    },
+    {
+      "id": "timestamp-oracle",
+      "name": "时间戳预言机",
+      "en": "Timestamp Oracle",
+      "aliases": ["TSO"],
+      "def": "通过单主持久化、复制及批量号段预留来对外提供线性一致单调递增 ID 的专用服务。",
+      "detail": "受 Google Percolator 启发并被 TiDB/TiKV 采用。它每次提前持久化并复制一整批 ID 区间，拿到复制确认后即可在内存里高速派号，分摊了单次请求的落盘和网络延迟。崩溃切主时最多跳过未发完的号段，绝不会发重或倒退。",
+      "section": "implementing-a-linearizable-id-generator",
+      "importance": 2,
+      "systems": ["Google Percolator", "TiDB", "TiKV"]
+    },
+    {
+      "id": "consensus",
+      "name": "共识",
+      "en": "Consensus",
+      "aliases": ["分布式共识"],
+      "def": "让多个分布式节点在存在故障与网络延迟的环境下，以不可反悔的方式就某个决定达成一致。",
+      "detail": "共识是分布式计算最核心的基础问题之一，与单值决定、容错 CAS、全序广播和原子提交等价。工程主流算法（Raft、Multi-Paxos、Zab、VSR）采用非拜占庭崩溃模型，靠递增纪元编号和多数派重叠投票自动选举领导者，防脑裂且保已提交写入不丢。",
+      "section": "sec_consistency_consensus",
+      "importance": 3,
+      "systems": ["Raft", "Paxos", "Zab", "ZooKeeper", "etcd"]
+    },
+    {
+      "id": "flp-impossibility",
+      "name": "FLP 不可能性结果",
+      "en": "FLP Impossibility",
+      "aliases": ["FLP 结果"],
+      "def": "证明只要存在节点崩溃可能，异步网络里的纯确定性算法就无法保证总能终止达成共识。",
+      "detail": "由 Fischer、Lynch 和 Paterson 证明。关键前提在于该模型禁止算法使用任何时钟、超时或随机数。在真实工程里，只要允许节点借助超时去怀疑某台机器失联（即使偶尔误判），或者引入随机化，共识就变得可解。",
+      "section": "sec_consistency_consensus",
+      "importance": 2,
+      "systems": []
+    },
+    {
+      "id": "single-value-consensus",
+      "name": "单值共识",
+      "en": "Single-Value Consensus",
+      "aliases": [],
+      "def": "多个节点各自提议一个值，算法从中选出唯一最终决定值的经典共识形式化表述。",
+      "detail": "必须满足四条属性：一致同意（两节点决定相同）、完整性（定了不改）、有效性（决定必来自某个提议）以及终止（少于半数节点崩溃时必须有进展）。单值共识对应选一次主或抢一次座位，连续决定多个值则常改用共享日志形态。",
+      "section": "single-value-consensus",
+      "importance": 2,
+      "systems": ["Paxos"]
+    },
+    {
+      "id": "shared-log",
+      "name": "共享日志",
+      "en": "Shared Log",
+      "aliases": ["仅追加日志"],
+      "def": "允许多个节点请求追加写入，并确保所有未崩溃节点按完全相同顺序读到相同条目的抽象日志。",
+      "detail": "它在形式化文献里等同于全序广播，需满足最终追加、可靠交付、仅追加、一致性与有效性五项属性。实践中 Raft、Multi-Paxos、Zab 和 VSR 几乎都以共享日志作为对外核心形态，用来驱动状态机复制、分布式锁或栅栏计数。",
+      "section": "sec_consistency_shared_logs",
+      "importance": 3,
+      "systems": ["Raft", "Zab", "ZooKeeper", "etcd", "Apache BookKeeper"]
+    },
+    {
+      "id": "total-order-broadcast",
+      "name": "全序广播",
+      "en": "Total Order Broadcast",
+      "aliases": ["原子广播", "全序组播"],
+      "def": "保证不丢失消息且所有节点以完全相同顺序交付每条消息的分布式消息传递协议。",
+      "detail": "它与共享日志是同一事物的不同学术命名：请求追加一条日志对应“广播”，从日志读取条目对应“交付”。全序广播在理论和工程上均与共识完全等价，是构建状态机复制、确定性存储过程串行事务和全局唯一排序的基础。",
+      "section": "sec_consistency_shared_logs",
+      "importance": 3,
+      "systems": ["ZooKeeper", "etcd", "Kafka"]
+    },
+    {
+      "id": "consensus-number",
+      "name": "共识数",
+      "en": "Consensus Number",
+      "aliases": [],
+      "def": "衡量某原子原语（加读写寄存器）最多能在多少个并发提议节点间解决共识问题的能力上限。",
+      "detail": "线性一致读写寄存器的共识数为 1（做不成双节点共识）；“获取并增加”由于在胜者广播前崩溃时第三者无法判别谁胜出，共识数仅为 2；而原子 CAS 与共享日志能在任意数量节点间达成共识，共识数为无穷大（∞）。",
+      "section": "fetch-and-add-as-consensus",
+      "importance": 2,
+      "systems": []
+    },
+    {
+      "id": "atomic-commitment",
+      "name": "原子提交",
+      "en": "Atomic Commitment",
+      "aliases": ["分布式原子提交"],
+      "def": "确保跨分片或多数据库事务的所有参与节点作出相同裁决（全提交或全中止）的协议问题。",
+      "detail": "它与共识一样满足一致同意、完整性、有效性（一票中止必中止）和非平凡性（全同意且无超时必提交）及终止属性。单点协调者的 2PC 在协调者崩溃时会阻塞，而容错原子提交与分布式共识在理论上彼此等价。",
+      "section": "atomic-commitment-as-consensus",
+      "importance": 2,
+      "systems": ["Spanner", "CockroachDB", "TiDB"]
+    },
+    {
+      "id": "state-machine-replication",
+      "name": "状态机复制",
+      "en": "State Machine Replication",
+      "aliases": ["SMR"],
+      "def": "让所有副本从相同初始状态出发，按共享日志规定的同一全序确定性执行操作以保持状态一致的架构。",
+      "detail": "它是把全序广播转化为容错数据库、事件溯源系统或确定性串行执行引擎的核心模式。只要日志条目有序、可靠且每个节点的处理逻辑是确定性的，各副本在任何时刻处理完同位置日志后的最终内存/磁盘状态就必然一致。",
+      "section": "sec_consistency_smr",
+      "importance": 3,
+      "systems": ["ZooKeeper", "etcd", "VoltDB", "CockroachDB"]
+    },
+    {
+      "id": "raft",
+      "name": "Raft",
+      "en": "Raft",
+      "aliases": [],
+      "def": "直接提供共享日志抽象、用任期编号与日志最新资格限制完成自动选主的主流共识算法。",
+      "detail": "Raft 显式把问题拆成领导者选举、日志复制与安全性约束，并用严格限制（只有日志至少与多数追随者一样新的节点才允许当选领导者）保护已提交日志不丢失。被 etcd、Consul、CockroachDB 等广泛采用，但在单条网络链路长期不稳定时仍可能发生频繁切主活锁。",
+      "section": "sec_consistency_consensus",
+      "importance": 3,
+      "systems": ["etcd", "Consul", "CockroachDB", "TiKV"]
+    },
+    {
+      "id": "paxos",
+      "name": "Paxos",
+      "en": "Paxos",
+      "aliases": ["Multi-Paxos"],
+      "def": "Lamport 提出的经典单值共识算法，工程中多扩展为提供共享日志的 Multi-Paxos。",
+      "detail": "Paxos 使用递增的投票编号（ballot number）和两轮重叠法定人数投票确保安全。不同于 Raft 限制候选人日志必须最新，Paxos 允许任何节点当选领导者，但要求新主在开始写新日志前必须先从其他节点补齐缺失的历史已确认条目。",
+      "section": "sec_consistency_consensus",
+      "importance": 3,
+      "systems": ["Google Chubby", "Google Spanner"]
+    },
+    {
+      "id": "zab",
+      "name": "Zab",
+      "en": "ZooKeeper Atomic Broadcast",
+      "aliases": ["ZooKeeper 原子广播"],
+      "def": "Apache ZooKeeper 使用的基于领导者的全序广播（共享日志）共识协议。",
+      "detail": "与 Raft、VSR 类似，Zab 原生面向有序复制日志而设计，自带领导者选举、纪元控制与同步日志复制到法定人数节点的能力，并为每条日志生成单调递增的 zxid 作为顺序与栅栏令牌依据。",
+      "section": "sec_consistency_consensus",
+      "importance": 2,
+      "systems": ["Apache ZooKeeper"]
+    },
+    {
+      "id": "epoch-number",
+      "name": "纪元编号（任期号）",
+      "en": "Epoch Number",
+      "aliases": ["ballot number", "view number", "term number", "任期号"],
+      "def": "每次领导者选举单调递增的编号，用来定义“每个纪元内领导者唯一”并仲裁新旧领导者冲突。",
+      "detail": "在 Paxos 中叫投票编号，VSR 叫视图编号，Raft 叫任期编号。领导者写日志前向法定人数投票确认不存在更高纪元，且选主与写日志的两个法定人数必有重叠，从而在不依赖物理时间的情况下彻底化解旧主假死复活导致的脑裂。",
+      "section": "from-single-leader-replication-to-consensus",
+      "importance": 2,
+      "systems": ["Raft", "Paxos", "Zab", "Viewstamped Replication"]
+    },
+    {
+      "id": "leader-election",
+      "name": "领导者选举",
+      "en": "Leader Election",
+      "aliases": ["自动选主"],
+      "def": "集群启动或现任主节点超时失联时，在避免脑裂的前提下从存活副本中自动确定新领导者的机制。",
+      "detail": "传统单主库依靠管理员手工切主，停机慢且不满足共识活性；共识算法靠递增纪元编号和多数派投票自动选主，或通过协调服务争抢租约来选主。正确的新主必须掌握所有已确认提交的历史日志，否则会覆写掉旧主已确认的数据。",
+      "section": "from-single-leader-replication-to-consensus",
+      "importance": 3,
+      "systems": ["ZooKeeper", "etcd", "Raft", "Paxos"]
+    },
+    {
+      "id": "unclean-leader-election",
+      "name": "非同步副本选举",
+      "en": "Unclean Leader Election",
+      "aliases": [],
+      "def": "在原领导者失联后，允许尚未追齐最新已提交日志的落后副本也当选新领导者的妥协策略。",
+      "detail": "例如 Kafka 可开启该选项换取更快的可用性恢复。但这直接放弃了共识理论的关键前提，新主可能覆写或丢弃旧主已经确认的记录，在遇到网络分区或异步掉队时极易造成数据丢失与损坏。",
+      "section": "subtleties-of-consensus",
+      "importance": 2,
+      "systems": ["Apache Kafka"]
+    },
+    {
+      "id": "reconfiguration",
+      "name": "重新配置",
+      "en": "Reconfiguration",
+      "aliases": ["动态成员变更"],
+      "def": "在不停机且不破坏共识安全性的前提下，向共识集群动态添加新投票节点或移除旧节点的过程。",
+      "detail": "经典共识理论常假定有投票权的集群成员从创建起就固定不变，但生产中经常需要扩容缩容、替换坏机或跨地域迁机房（先加新节点再摘旧节点）。共识工程实现通过重新配置协议确保新旧成员集合切换期间不会选出两个互相冲突的多数派。",
+      "section": "subtleties-of-consensus",
+      "importance": 2,
+      "systems": ["Raft", "etcd", "ZooKeeper"]
+    },
+    {
+      "id": "coordination-service",
+      "name": "协调服务",
+      "en": "Coordination Service",
+      "aliases": ["分布式协调服务"],
+      "def": "基于共识构建、专为大规模集群提供锁、租约、栅栏、故障检测与变更通知的专用小集群系统。",
+      "detail": "以 Google Chubby 为蓝本，代表系统有 ZooKeeper、etcd 和 Consul（分别支撑 Spark、Flink、Kubernetes）。它们只管少量低频变更元数据，让成千上万节点把昂贵的共识“外包”给 3 到 5 个专用节点，但服务发现等高可用场景常需另配缓存或观察者节点。",
+      "section": "sec_consistency_coordination",
+      "importance": 3,
+      "systems": ["Google Chubby", "Apache ZooKeeper", "etcd", "Consul"]
+    },
+    {
+      "id": "zookeeper",
+      "name": "ZooKeeper",
+      "en": "Apache ZooKeeper",
+      "aliases": ["Apache ZooKeeper"],
+      "def": "基于 Zab 协议的开源协调服务，提供层级键值、临时节点、变更监听和全局递增 zxid。",
+      "detail": "广泛用于 Spark、Flink 高可用模式与大集群选主分片分配（常配合 Apache Curator 库封装）。它的写入严格线性一致，但默认读请求可由任意副本响应而可能陈旧；对于无需线性一致的服务发现读取，还提供不参与投票的观察者节点分担吞吐。",
+      "section": "sec_consistency_coordination",
+      "importance": 3,
+      "systems": ["Apache ZooKeeper", "Apache Curator", "Spark", "Flink"]
+    },
+    {
+      "id": "etcd",
+      "name": "etcd",
+      "en": "etcd",
+      "aliases": [],
+      "def": "基于 Raft 共识算法的高可用键值协调服务，从版本 3 起默认提供线性一致读取。",
+      "detail": "作为 Kubernetes 控制平面的状态基石，etcd 把少量关键集群状态放进内存并落盘复制，用修订号（revision）充当单调栅栏令牌，并提供租约、心跳保活与键变更监听。它通过向法定人数验证当前领导权来保障读请求不陈旧。",
+      "section": "sec_consistency_coordination",
+      "importance": 3,
+      "systems": ["etcd", "Kubernetes"]
+    },
+    {
+      "id": "ephemeral-node",
+      "name": "临时节点",
+      "en": "Ephemeral Node",
+      "aliases": ["临时键值"],
+      "def": "与客户端长会话和心跳绑定、一旦租约超时失联即由协调服务自动删除的元数据条目。",
+      "detail": "在 ZooKeeper 中称为临时节点，是分布式故障检测与自动工作分配的关键拼图。工作节点上线时创建临时节点并在崩溃或会话超时后自动消失，再配合协调服务的变更通知，集群就能在不轮询的情况下及时感知上下线并触发分片重分配。",
+      "section": "sec_consistency_coordination",
+      "importance": 2,
+      "systems": ["Apache ZooKeeper", "etcd", "Consul"]
+    }
+  ],
+  "relations": [
+    { "from": "linearizability", "to": "eventual-consistency", "type": "contrasts", "label": "保证单份数据新鲜度 vs 允许旧读与并发冲突" },
+    { "from": "linearizability", "to": "serializability", "type": "contrasts", "label": "管单对象时间新鲜度 vs 管多对象事务隔离" },
+    { "from": "strict-serializability", "to": "linearizability", "type": "uses", "label": "组合实时新鲜度保证" },
+    { "from": "strict-serializability", "to": "serializability", "type": "uses", "label": "组合多对象事务串行等价性" },
+    { "from": "linearizability", "to": "read-your-writes", "type": "enables", "label": "强于并涵盖读己之写、单调读与一致前缀读" },
+    { "from": "linearizability", "to": "leader-election", "type": "enables", "label": "防止选主抢租约时产生双主脑裂" },
+    { "from": "linearizability", "to": "uniqueness-constraint", "type": "enables", "label": "支持写时硬性拦截同名并发冲突" },
+    { "from": "linearizability", "to": "cross-channel-timing-dependency", "type": "solves", "label": "消除存储与消息双通道间的旧读竞态" },
+    { "from": "single-leader-replication", "to": "linearizability", "type": "enables", "label": "读写全走真主且无切主丢数时可达成" },
+    { "from": "multi-leader-replication", "to": "linearizability", "type": "contrasts", "label": "多点异步写入产生冲突，不线性一致" },
+    { "from": "leaderless-replication", "to": "linearizability", "type": "contrasts", "label": "网络抖动或用 LWW 时即便 w+r>n 也不线性一致" },
+    { "from": "read-repair", "to": "quorum", "type": "enables", "label": "同步读修复配写前读最高戳可补救普通读写" },
+    { "from": "cap-theorem", "to": "linearizability", "type": "uses", "label": "定理中的 C 严格指代线性一致性" },
+    { "from": "network-partition", "to": "cap-theorem", "type": "causes", "label": "分区故障逼迫在线性一致与可用性间二选一" },
+    { "from": "pacelc", "to": "cap-theorem", "type": "related", "label": "补充无分区时延迟 L 与一致性 C 的权衡" },
+    { "from": "memory-barrier", "to": "linearizability", "type": "enables", "label": "强制同步多核缓存以恢复内存操作线性顺序" },
+    { "from": "id-generator", "to": "fetch-and-add", "type": "uses", "label": "单节点自增靠原子获取并增加实现" },
+    { "from": "timestamp-oracle", "to": "id-generator", "type": "implements", "label": "通过单主复制与批量预留提供线性一致发号" },
+    { "from": "clock-confidence-interval", "to": "id-generator", "type": "enables", "label": "Spanner 等置信区间过去即可无通信发线性一致戳" },
+    { "from": "clock-skew", "to": "id-generator", "type": "causes", "label": "打乱基于日历时钟的分布式 ID 排序" },
+    { "from": "logical-clock", "to": "causality", "type": "uses", "label": "不数物理秒数而按事件因果依赖排序" },
+    { "from": "logical-clock", "to": "total-order", "type": "enables", "label": "让任意两个时间戳都能直接比较先后" },
+    { "from": "lamport-timestamp", "to": "logical-clock", "type": "is-a", "label": "以（计数器, 节点 ID）实现紧凑因果全序" },
+    { "from": "hybrid-logical-clock", "to": "lamport-timestamp", "type": "related", "label": "融合物理时间以弥补纯逻辑计数脱离日期的短板" },
+    { "from": "hybrid-logical-clock", "to": "time-of-day-clock", "type": "uses", "label": "以物理微秒为基底并在收消息与取戳时单调推进" },
+    { "from": "vector-clock", "to": "lamport-timestamp", "type": "contrasts", "label": "存每节点计数器，体积更大但能精确判别并发" },
+    { "from": "logical-clock", "to": "mvcc", "type": "enables", "label": "生成符合因果一致快照的事务 ID" },
+    { "from": "consensus", "to": "linearizability", "type": "enables", "label": "靠自动安全切主与法定人数验证实现容错强一致" },
+    { "from": "flp-impossibility", "to": "consensus", "type": "related", "label": "证明纯异步确定性算法无法保证每次都终止" },
+    { "from": "single-value-consensus", "to": "consensus", "type": "is-a", "label": "多节点就单个提议值达成最终决定" },
+    { "from": "compare-and-set", "to": "consensus", "type": "related", "label": "容错线性一致 CAS 与共识完全等价" },
+    { "from": "shared-log", "to": "total-order-broadcast", "type": "related", "label": "同一抽象：广播对应请求追加，交付对应读日志" },
+    { "from": "total-order-broadcast", "to": "consensus", "type": "related", "label": "全序广播与共识等价且是主流工程接口" },
+    { "from": "atomic-commitment", "to": "consensus", "type": "related", "label": "容错原子提交与共识彼此等价（多了全票通过约束）" },
+    { "from": "fetch-and-add", "to": "consensus-number", "type": "related", "label": "共识数为 2，最多只能解决两个节点的共识" },
+    { "from": "compare-and-set", "to": "consensus-number", "type": "related", "label": "共识数为无穷大，可解决任意数量节点的共识" },
+    { "from": "state-machine-replication", "to": "shared-log", "type": "uses", "label": "所有副本按共享日志全序确定性重放写入" },
+    { "from": "state-machine-replication", "to": "event-sourcing", "type": "related", "label": "本质同样是从不可变有序事件日志重放状态" },
+    { "from": "shared-log", "to": "fencing-token", "type": "enables", "label": "单调日志序号（如 zxid）天然充当栅栏令牌" },
+    { "from": "raft", "to": "shared-log", "type": "implements", "label": "直接提供共享日志抽象的典型共识算法" },
+    { "from": "paxos", "to": "single-value-consensus", "type": "implements", "label": "原生解决单值共识，Multi-Paxos 扩展成共享日志" },
+    { "from": "zab", "to": "total-order-broadcast", "type": "implements", "label": "ZooKeeper 底层基于领导者的原子广播协议" },
+    { "from": "epoch-number", "to": "leader-election", "type": "part-of", "label": "保每个纪元领导者唯一，高编号压倒旧主" },
+    { "from": "leader-election", "to": "split-brain", "type": "solves", "label": "重叠多数派投票防止新旧领导者同时写日志" },
+    { "from": "unclean-leader-election", "to": "consensus", "type": "contrasts", "label": "允许落后副本上台，换可用性但破坏共识安全保证" },
+    { "from": "reconfiguration", "to": "consensus", "type": "part-of", "label": "支持集群在不破坏安全性下动态增删成员" },
+    { "from": "two-phase-commit", "to": "raft", "type": "contrasts", "label": "协调者一票否决阻塞协议 vs 任意节点可触发多数派推进" },
+    { "from": "coordination-service", "to": "consensus", "type": "uses", "label": "把共识封装到 3 到 5 个专用节点服务大集群" },
+    { "from": "zookeeper", "to": "coordination-service", "type": "is-a", "label": "基于 Zab 的经典开源协调服务" },
+    { "from": "etcd", "to": "coordination-service", "type": "is-a", "label": "基于 Raft 且默认线性一致读的协调服务" },
+    { "from": "zookeeper", "to": "zab", "type": "uses", "label": "底层使用 Zab 算法" },
+    { "from": "etcd", "to": "raft", "type": "uses", "label": "底层使用 Raft 算法" },
+    { "from": "ephemeral-node", "to": "coordination-service", "type": "part-of", "label": "随心跳会话超时自动消失以实现故障检测" },
+    { "from": "coordination-service", "to": "rebalancing", "type": "enables", "label": "靠临时节点、CAS 和通知自动分配并重平衡分片" },
+    { "from": "service-discovery", "to": "coordination-service", "type": "uses", "label": "可用其做注册表，但常更适合 DNS 缓存或观察者节点" }
+  ],
+  "comparisons": [
+    {
+      "title": "线性一致性 vs 可串行化",
+      "section": "sec_consistency_lin_definition",
+      "headers": ["对比维度", "线性一致性（Linearizability）", "可串行化（Serializability）", "严格可串行化（Strict Serializability）"],
+      "rows": [
+        ["作用对象", "单个对象（寄存器）的读写和 CAS", "跨越多个对象（多行/多文档）的事务", "跨多个对象的完整事务"],
+        ["核心保证", "时间新鲜度：前一个操作完成后，后者必须看到不旧于它的状态", "隔离性：并发结果等同于按某种串行顺序一个接一个执行", "同时具备串行等价性与实时新鲜度"],
+        ["不防什么 / 缺什么", "不把操作编成事务，防不住写偏差和幻读", "不保证实时新鲜度，事务可能读到略旧的一致快照", "需要跨事务昂贵协调，性能与延迟代价极高"],
+        ["代表关系", "etcd v3 默认读写、ZooKeeper 写", "CockroachDB 默认可串行化、PostgreSQL SSI", "单节点数据库、Google Spanner"]
+      ],
+      "note": "一致性模型（管时间新鲜度）和事务隔离级别（管多对象并发边界）在很大程度上可以独立选择。"
+    },
+    {
+      "title": "四类复制架构与线性一致性能力对比",
+      "section": "sec_consistency_implementing_linearizable",
+      "headers": ["复制方式", "能否线性一致", "关键前提与破坏原因", "网络分区时的表现"],
+      "rows": [
+        ["单主复制", "有可能", "读写全走主库且确认真主未失位；异步切主会丢数据破坏线性一致性", "追随者孤立区既不能写也不能线性一致读（CP 停摆）"],
+        ["共识算法（Raft/Zab/Paxos）", "很可能", "自带防脑裂切主；读操作也须通过法定人数确认领导权（如 etcd v3）", "多数派正常推进，少数派阻塞不可用"],
+        ["多主复制", "不能", "多节点并发受理写入并异步互传，存在并发写冲突", "分区两侧各自照常读写，恢复后再解决冲突（AP）"],
+        ["无主复制（Dynamo 仲裁）", "多半不能", "延迟波动时即便 w+r>n 仍可能旧读；用日历时钟 LWW 必破坏线性一致；且做不了 CAS", "各本地节点可响应请求，可用性高但无新鲜度保证"]
+      ],
+      "note": "强求线性一致性连异步复制下的单主切主、以及未等待同步读修复的仲裁读都达不到。"
+    },
+    {
+      "title": "分布式 ID 生成与时钟排序方案对比",
+      "section": "sec_consistency_timestamps",
+      "headers": ["方案", "空间/开销", "顺序保证", "跨区/跨库能力与局限"],
+      "rows": [
+        ["单节点自增（获取并增加）", "64 位紧凑", "线性一致全序", "单点故障；跨区往返慢；高写吞吐易成瓶颈"],
+        ["分片位段 / 预分配 ID 块", "64 位紧凑", "全局无严格顺序", "节点进度不一或提前用块导致后来者拿到更小号"],
+        ["随机 UUID（v4）", "128 位", "纯随机无序", "本地无协调生成，无法从 ID 比较谁先谁后"],
+        ["日历时间戳 + 唯一位（Snowflake/UUIDv7）", "64~128 位", "近似时间序", "依赖 NTP；快钟慢钟偏差或时钟跳变会令顺序反转"],
+        ["Lamport 时钟", "几字节（计数器, 节点ID）", "严格因果全序", "脱离物理日期；未通信节点间无法保证实时先后"],
+        ["混合逻辑时钟（HLC）", "物理微秒 + 逻辑位", "因果全序 + 近似日期", "兼具可检索性与单调性，仍不能区分并发或保跨库线性序"],
+        ["向量时钟", "每节点一个整数（大）", "精确判别因果与并发", "存储与传输随节点数膨胀，适合小集群冲突检测"],
+        ["时间戳预言机 / Spanner 区间", "64 位 / 高精钟", "线性一致全序", "TSO 单主难跨区多活；Spanner 需高精度同步时钟硬件"]
+      ],
+      "note": "即便拥有线性一致的 ID 生成器，在节点可能失联时依然不能独立用来实现分布式锁。"
+    },
+    {
+      "title": "共识等价家族与原子原语能力对比",
+      "section": "sec_consistency_faces",
+      "headers": ["问题 / 原语", "共识数", "核心操作与额外约束", "工程地位与转换关系"],
+      "rows": [
+        ["线性一致读写寄存器", "1", "read / write；可在纯异步模型靠仲裁实现", "解决不了共识，哪怕 2 个节点也无法定唯一胜者"],
+        ["获取并增加（Fetch-and-Add）", "2", "原子自增并返回旧值", "3 节点以上时胜者在广播前崩溃会卡死；仅解 2 节点共识"],
+        ["单值共识", "∞", "提议与决定；满足一致同意、完整性、有效性、终止", "经典理论定义，连续决定多个值开销大（如原生 Paxos）"],
+        ["线性一致比较并设置（CAS）", "∞", "仅当旧值匹配预期时原子改新值", "是实现锁、租约和唯一性约束的直接操作接口"],
+        ["共享日志（全序广播）", "∞", "请求追加与按全序读取条目；五项可靠性属性", "工程最常用接口（Raft、Zab、Multi-Paxos），直接驱动 SMR"],
+        ["原子提交", "∞", "全提交或全中止；任意一票中止则全局必须中止", "2PC 单协调者会阻塞，靠共识可升级为容错原子提交"]
+      ],
+      "note": "单值共识、CAS、共享日志与原子提交完全等价：掌握任意一个的解法就能系统性变换出其余几个。"
+    },
+    {
+      "title": "协调服务功能与共识必要性划分",
+      "section": "sec_consistency_coordination",
+      "headers": ["功能", "协调服务做法", "是否真正需要共识", "工程注意事项"],
+      "rows": [
+        ["领导者选举与锁租约", "对同一键原子 CAS 抢租约", "必须需要", "必须搭配递增序列号作栅栏令牌，防进程暂停覆盖写"],
+        ["栅栏令牌生成", "暴露单调日志序号（如 zxid / revision）", "必须需要", "需要全序保证新租约持有人严格拿到更大的令牌"],
+        ["故障检测与临时节点", "长会话心跳超时后自动删掉临时节点", "自身不需，组合极有用", "连接瞬断保留租约，超过租约超时才判定客户端挂掉"],
+        ["分片分配与再平衡", "原子写入归属关系 + 临时节点 + 变更通知", "核心归属修改需要", "只放低频变动元数据；共识外包给 3~5 个专用协调节点"],
+        ["配置管理", "将超时或线程池等参数存成键值并监听", "不需要", "已在跑协调服务时可顺手复用，也可用定时拉取文件代替"],
+        ["服务发现", "实例启动写注册表供上下游查询", "往往不需要", "服务发现重高可用与低延迟，更宜用 DNS 缓存或观察者副本"]
+      ],
+      "note": "协调服务不是通用高速数据库，每秒变化数千次的数据应放入常规数据库或 Apache BookKeeper。"
+    }
+  ],
+  "pitfalls": [
+    {
+      "myth": "可串行化和线性一致性是一回事，或者开启了可串行化就等于拥有线性一致性。",
+      "truth": "可串行化管多对象事务的隔离顺序，允许读到略早的一致快照；线性一致性管单对象操作的时间新鲜度，却防不住写偏差。比如 CockroachDB 提供可串行化但并不提供严格可串行化。",
+      "section": "sec_consistency_lin_definition"
+    },
+    {
+      "myth": "在 Dynamo 风格的无主数据库里，只要配好 w + r > n 的法定人数，读出来的值就是线性一致的强一致性。",
+      "truth": "网络延迟波动时，并发写期间可能出现 A 读到新值、紧接着 B 从另两个节点读到旧值的情况；若系统还采用基于日历时钟的 LWW（如 Cassandra），必然破坏线性一致性。此外仲裁读写也实现不了 CAS。",
+      "section": "sec_consistency_quorum_linearizable"
+    },
+    {
+      "myth": "CAP 定理说明分布式数据库只能在“一致性、可用性、分区容错性”三者里任选其二。",
+      "truth": "网络分区是一种不可避免的故障而非可选开关。网络正常时系统完全可以同时线性一致又可用；只有分区发生时，才必须在保线性一致（停掉部分节点）和保可用（允许返回旧值或冲突写）间取舍。",
+      "section": "the-cap-theorem"
+    },
+    {
+      "myth": "现代系统舍弃线性一致性主要就是为了应付 CAP 里的网络分区容错。",
+      "truth": "恰恰相反，多核 CPU 内存模型和很多分布式库放弃线性一致，首要原因是追求日常性能。理论证明线性一致读写的响应时间绕不开网络延迟的不确定度，平时就很慢，并非只在断网时才变慢。",
+      "section": "linearizability-and-network-delays"
+    },
+    {
+      "myth": "只要给分布式事件打上 Lamport 时钟或混合逻辑时钟，就能解决“先改私密权限再传照片”的乱序问题，甚至能拿来抢分布式锁。",
+      "truth": "Lamport 和 HLC 只对节点相互通信见过的事件保因果序，互不通信的两个数据库或两台客户端设备仍可能产出倒置的时间戳；而且抢锁时节点若失联，谁也确认不了自己手里就是全局最小戳，因此逻辑时钟做不了容错锁。",
+      "section": "enforcing-constraints-using-logical-clocks"
+    },
+    {
+      "myth": "有了线性一致的读写寄存器，或者直接靠两阶段提交（2PC），就能等效解决分布式共识问题。",
+      "truth": "线性一致读写寄存器的共识数为 1，在异步模型下可由仲裁实现而 FLP 证明共识不行，故光靠读写解决不了共识；而 2PC 只能由单一协调者要求全员同意，一旦协调者挂掉就阻塞，远不如任意节点均可发起、只需多数派重叠投票的共识算法。",
+      "section": "from-single-leader-replication-to-consensus"
+    },
+    {
+      "myth": "用了 ZooKeeper 这类共识协调服务，它的读写操作就天然全是线性一致的，用来做服务发现也毫无副作用。",
+      "truth": "ZooKeeper 的写是线性一致的，但普通读请求可能打到落后副本而返回陈旧结果（etcd v3 才默认线性一致读）。此外服务发现更看重全站不瘫痪的低延迟与高可用，盲目依赖强一致共识读反而容易让注册中心拖垮整体可用性。",
+      "section": "service-discovery"
+    }
+  ],
+  "quiz": [
+    {
+      "q": "某线性一致键值存储里，键 x 初始为 0。客户端 C 发起 write(x, 1)，该写请求在 t=10ms 发出、直到 t=50ms 才收到 ok 响应。在 t=20ms 时客户端 A 发起 read(x) 并在 t=28ms 读到了 1；随后客户端 B 在 t=32ms 发起 read(x) 并于 t=42ms 结束。B 这次读取合法的返回值是什么？",
+      "options": [
+        "只能返回 1",
+        "可能返回 0 或 1，因为 B 的请求与 C 的写入在时间上重叠",
+        "必须返回 0，因为 t=42ms 时 C 还没收到写入成功的响应",
+        "可能返回 0，只要之后客户端 C 收到 ok 就没问题"
+      ],
+      "answer": 0,
+      "explain": "在线性一致系统里，只要某个客户端已经读到了新值 1，就说明写操作在那一刻之前已经原子生效。客户端 B 的读（32ms~42ms）严格晚于客户端 A 的读（20ms~28ms），因此时间线不能倒退，B 必须返回 1，哪怕写请求直到 50ms 才收到 ok。",
+      "section": "sec_consistency_lin_definition"
+    },
+    {
+      "q": "某分布式数据库保证所有多对象事务都具备“可串行化”隔离级别，但不保证“线性一致性”（即不是严格可串行化）。这在实际业务中意味着什么？",
+      "options": [
+        "并发事务之间可能发生写偏差和幻读",
+        "单个事务可能读到自己之前写入的未提交脏数据",
+        "系统在正常网络下必然会在两个地区之间同时触发脑裂",
+        "虽然结果等效于某种串行顺序，但刚提交完事务后，另一个紧接着开始的只读事务仍可能读到提交前的旧状态"
+      ],
+      "answer": 3,
+      "explain": "可串行化管的是事务隔离，能彻底消灭脏读、写偏差和幻读，但允许把后启动的只读事务排在先完成事务的串行顺序前面，即允许合法的陈旧读取。只有叠加了线性一致性的严格可串行化才保证实时新鲜度。",
+      "section": "sec_consistency_lin_definition"
+    },
+    {
+      "q": "某视频平台架构如下：Web 服务器先把原始视频文件写入多副本对象存储并收到写入成功响应，再把“开始转码”的消息发给消息队列；转码服务消费到消息后，从对象存储拉取该文件。什么情况下会出现“转码服务找不到文件或转码了旧版本文件”的事故？",
+      "options": [
+        "因为消息队列没有采用同步全序广播算法",
+        "因为对象存储只保证了单节点持久化而没开启线程锁",
+        "因为对象存储不满足线性一致性，消息队列投递比存储内部复制跑得更快，跨通道发生竞态",
+        "因为转码服务在拉取文件前没有先向 ZooKeeper 申请全局租约"
+      ],
+      "answer": 2,
+      "explain": "Web 服务器与转码器之间存在“文件存储”和“消息队列”两条通信通道。若文件存储缺少线性一致性（新鲜度保证），消息队列传信可能跑赢存储内部副本复制，导致转码器在步骤 5 读到旧版本甚至读不到文件，造成永久不一致。",
+      "section": "cross-channel-timing-dependencies"
+    },
+    {
+      "q": "一个包含 n=3 个副本的 Dynamo 风格无主复制键值库，配置了 w=3、r=2。在一次并发更新 x 从 0 改为 1 期间，客户端 A 先完成读取并看到了 1，随后开始的客户端 B 从另外两个副本读到的却都是 0（图 10-6）。如果强行用“读取方等同步读修复完成 + 写入方先读最大时间戳”把它改造成线性一致读写后，这套架构还能做什么、不能做什么？",
+      "options": [
+        "既能线性一致地读写，也能免费实现线性一致的 CAS（比较并设置）",
+        "可以实现线性一致的普通读和写，但依然实现不了线性一致的 CAS，后者需要共识",
+        "什么也做不了，只要用日历时钟（哪怕等了读修复）就能立刻变成线性一致",
+        "会退化成多主复制，不再受网络延迟影响"
+      ],
+      "answer": 1,
+      "explain": "在异步网络里靠同步读修复和写前读取最大时间戳，只能把 Dynamo 仲裁改造成线性一致的读写寄存器，且性能代价很大（Cassandra 还因使用日历时钟 LWW 而仍不线性一致）。然而线性一致读写寄存器的共识数为 1，仍实现不了线性一致 CAS。",
+      "section": "sec_consistency_quorum_linearizable"
+    },
+    {
+      "q": "某业务部署在美东与美西两个数据中心，之间突然断网形成网络分区。以下关于单主复制数据库与多主复制数据库此时行为的判断，哪项准确？",
+      "options": [
+        "单主复制只要在美西本地有从库，美西客户端依然能继续执行写入和线性一致读",
+        "多主复制遇到分区后两个地区都会彻底不可用，因为无法通过共识投票",
+        "若要求线性一致性，单主下无法连到主库的地区在断网期间只能停摆（CP）；多主各区可继续处理本地请求，但不满足线性一致（AP）",
+        "按照 CAP 定理，如果系统选了“一致性和可用性”，就可以彻底杜绝网络分区的发生"
+      ],
+      "answer": 2,
+      "explain": "网络分区不是可选开关，而是必然会出现的故障。单主系统里追随者所在地区连不上领导者，既不能写也不能执行线性一致读（必须停摆保 CP，或降级读旧值）；多主系统各区可独立接受本地写（AP），等网络恢复后再异步合并冲突。",
+      "section": "the-cap-theorem"
+    },
+    {
+      "q": "哪怕同一台多核服务器内部不存在跨机房网络分区，现代多核 CPU 的主存访问模型默认也不满足线性一致性。这说明了什么道理？",
+      "options": [
+        "很多系统放弃线性一致性是为了追求常规性能与低延迟，而不仅仅是为了应对网络分区",
+        "因为 CPU 核心之间也存在恶意拜占庭故障",
+        "因为单台机器的内存大小有限，无法存储多份版本",
+        "说明 CAP 定理同样完美解释了单机 CPU 缓存架构"
+      ],
+      "answer": 0,
+      "explain": "现代多核 CPU 让每个核先读写私有缓存再异步刷回主存，访问速度比直读主存快得多，除非显式加内存屏障。这里通信高度可靠，放弃线性一致性纯属性能权衡；分布式数据库放宽一致性很多时候也是基于同样原因，而且 Attiya 和 Welch 已证明线性一致必然受制于网络延迟不确定度。",
+      "section": "linearizability-and-network-delays"
+    },
+    {
+      "q": "某聊天系统要为跨地区用户发出的每条消息分配全局唯一 ID，要求 ID 必须反映消息真实先后顺序（先发出的消息拿到的 ID 严格小于后发出的消息，哪怕发自不同节点或地区）。以下哪种分布式 ID 方案能保证这个要求？",
+      "options": [
+        "分片奇偶分配：节点 A 只发偶数，节点 B 只发奇数",
+        "随机生成 128 位 UUID 第 4 版",
+        "利用 NTP 同步日历时钟，生成高位为时间戳、低位为分片序列号的 Twitter Snowflake ID",
+        "由单主复制持久化并批量预留的线性一致时间戳预言机（TSO），或 Spanner 带不确定区间等待的高精时钟"
+      ],
+      "answer": 3,
+      "explain": "分片分配和预分块会导致跨节点进度差而乱序；UUID v4 完全随机；Snowflake/UUIDv7 依赖易受 NTP 偏差和跳变影响的日历时钟，至多给出近似序。只有线性一致 ID 生成器（如带复制的 TSO 或 Spanner 等置信区间过去）才能保证先完成的请求一定拿到更大 ID。",
+      "section": "implementing-a-linearizable-id-generator"
+    },
+    {
+      "q": "一个使用 Lamport 时钟的聊天室里，观察到三条消息的时间戳分别是 (1, \"Aaliyah\")、(1, \"Caleb\") 和 (2, \"Bryce\")。仅凭这三个时间戳，你能可靠得出什么结论？",
+      "options": [
+        "Aaliyah 绝对早于 Caleb 几毫秒发出消息",
+        "Aaliyah 和 Caleb 计数器同为 1，说明这两条消息彼此并发；但仅靠计数器不同（2 vs 1），一般无法反推 Bryce 一定看到过 Aaliyah",
+        "Bryce 一定是在本地物理时钟第 2 秒发出的消息",
+        "该聊天室满足线性一致性，不会出现图 10-10 那样的跨设备隐私泄露"
+      ],
+      "answer": 1,
+      "explain": "Lamport 计数器相同（均为 1）且节点不同时，双方不可能看过对方的消息，可以确定两条并发；但当计数器不同时，大计数器既可能是因果回复推高所致，也可能是某节点自己发过多次消息，一般无法单看两枚戳区分并发与因果（需用向量时钟），更无法保证未通信节点间的线性序。",
+      "section": "lamporthybrid-logical-clocks-vs-vector-clocks"
+    },
+    {
+      "q": "为什么社交网站用户先在笔记本电脑把账号改成“私密”、接着立刻用手机上传照片，若账户库与照片库各自使用独立的混合逻辑时钟（HLC）给 MVCC 事务打时间戳，依然可能把私密照片泄露给非好友访客（图 10-10）？",
+      "options": [
+        "因为 HLC 在 NTP 校正时钟回拨时会倒退生成更小的时间戳",
+        "因为 HLC 只能生成 128 位随机 UUID，不能比较大小",
+        "因为 HLC 和 Lamport 时钟一样只保证新戳大于“本节点见过”的戳；照片库没读取过账户库，本地计数可能落后，导致照片时间戳小于改私密的时间戳",
+        "因为 MVCC 快照隔离不支持 HLC 时间戳"
+      ],
+      "answer": 2,
+      "explain": "用户通过现实动作先操作电脑再操作手机，但两个后端库彼此未通信，照片库的本地逻辑时钟/HLC 可能略滞后于账户库，给后传的照片打上更小的时间戳；此时一位访客的 MVCC 读快照时间戳恰好卡在两者中间，就会看到照片却以为账户仍是公开的。",
+      "section": "sec_consistency_linearizable_id"
+    },
+    {
+      "q": "既然线性一致的 ID 生成器已经能保证“后来发起的请求拿到的 ID 严格更大”，为什么多个节点还是不能只靠它来容错地抢同一把分布式锁？",
+      "options": [
+        "节点必须收到“所有可能发号节点”的消息才能确定自己手里是最小 ID；只要有一台节点宕机或断网，谁也排除不了它拿着更小 ID，整个系统就卡死了",
+        "因为 ID 生成器只能用 32 位整数，很快就会耗尽",
+        "因为获取并增加指令在多核 CPU 上不是原子的",
+        "因为分布式锁必须要求每个节点拿到相同的 ID，而不是最小的 ID"
+      ],
+      "answer": 0,
+      "explain": "按最小时间戳定胜负只解决了一半问题：在存在崩溃和网络丢包的分布式环境里，节点如何知道没有一个还没收到消息的节点手里握着更小的时间戳？等待所有节点汇报会让系统在任意单节点宕机时停摆，容错抢锁必须依赖共识。",
+      "section": "enforcing-constraints-using-logical-clocks"
+    },
+    {
+      "q": "关于“获取并增加（fetch-and-add）”原语和共识的关系，为什么说它的共识数是 2 而不是无穷大？",
+      "options": [
+        "因为计数器每次只能加 2",
+        "因为如果提议者达到 3 个或更多，读到初始值 0 的胜者一旦在通知大家前崩溃，其余节点只知自己输了却不知道谁赢，也无法改选，导致共识无法终止",
+        "因为原子获取并增加只能用乐观锁在单机上实现",
+        "因为超过 2 个节点就会违反共享日志的有效性属性"
+      ],
+      "answer": 1,
+      "explain": "若确定只有两个提议者，双方先互相交换提议值再调用获取并增加，读到 0 的选自己、读到 1 的选对方，即使胜者崩溃另一方也能安全决策；但到了 3 个节点以上，输家根本不知道剩下的节点里谁拿到了 0，胜者一旦发消息前崩了，谁也收不到结果又不能重选（因为 0 号胜者可能日后恢复）。",
+      "section": "fetch-and-add-as-consensus"
+    },
+    {
+      "q": "FLP 不可能性结果证明在异步模型里没有确定性算法能始终达成共识。为什么工业界依然能造出 Raft、Paxos 和 Zab 这样可靠的共识系统？",
+      "options": [
+        "因为 Raft 和 Paxos 使用了硬件时钟置信区间，完全摆脱了超时",
+        "因为 FLP 只适用于拜占庭故障，不适用于崩溃故障",
+        "因为 FLP 假定算法禁用时钟和超时且必须 100% 终止；只要允许靠超时怀疑节点崩溃（哪怕偶尔误判）或使用随机性，共识在实践中就能顺利终止",
+        "因为只要把集群节点数增加到 5 个以上，FLP 定理就会自动失效"
+      ],
+      "answer": 2,
+      "explain": "FLP 结果针对的是“不能使用任何时钟或超时”的纯异步确定性算法。真实共识算法允许利用超时做故障怀疑，或引入随机化绕过死锁边界，因此在常见网络环境下可以持续取得进展，同时无论何时都守住安全属性。",
+      "section": "sec_consistency_consensus"
+    },
+    {
+      "q": "共识算法的两轮投票（选主 + 表决追加日志）表面上有点像两阶段提交（2PC），但本质差异在哪里？两轮投票的法定人数又为什么要强制重叠？",
+      "options": [
+        "共识必须全员投同意才能写日志，2PC 只需多数派；重叠是为了防止时钟回拨",
+        "2PC 只允许单一协调者发起且需全员同意（协调者挂就阻塞）；共识里任何节点都可按新纪元发起选主，且两轮法定人数重叠保证若存在更高纪元的新主，第二轮表决里必有投过票的节点知情并拦截旧主",
+        "共识只能决定提交或中止，不能写入任意日志条目；重叠是为了提高读吞吐量",
+        "2PC 的共识数为 2，而 Raft 的两轮投票不需要纪元编号"
+      ],
+      "answer": 1,
+      "explain": "选主和写日志两个法定人数必须有至少一个交集节点：如果有新领导者在更高纪元通过第一轮选主胜出，那批选主节点里必有一员也落入旧主第二轮写日志的法定人数中；它发现更高纪元就不会再给旧主投赞成票，从而彻底拦截旧主写入。",
+      "section": "from-single-leader-replication-to-consensus"
+    },
+    {
+      "q": "一家公司运行着 3,000 个存储分片的分布式系统，需要可靠管理“谁是各分片的当前主节点”以及新节点加入时的分片再平衡。根据本章建议，为什么不要让这 3,000 个节点直接一起跑共识算法，而应引入 ZooKeeper 或 etcd 等协调服务？",
+      "options": [
+        "因为共识算法无法支持超过 10 个分片的静态配置",
+        "因为协调服务可以免费把每条高频业务写请求缓存到 DNS 里",
+        "因为 ZooKeeper 和 etcd 支持拜占庭容错，能防止存储节点作恶",
+        "因为共识每多一个节点操作反而变慢，让数千节点跑共识效率极低；把低频变更的归属元数据“外包”给 3~5 个固定节点的专用协调服务，配合临时节点、栅栏和变更通知才合理"
+      ],
+      "answer": 3,
+      "explain": "共识需每次操作与法定人数同步通信，增加节点会拖慢性能而非提升吞吐。专用协调服务只用 3~5 个节点运行共识，通过原子租约、单调栅栏号（zxid/revision）、心跳临时节点与变更推送接管低频元数据协调，是大规模集群的典型工程解法。",
+      "section": "allocating-work-to-nodes"
+    }
+  ],
+  "flashcards": [
+    {
+      "front": "线性一致性（Linearizability）的核心直觉是什么？它又有哪些常见别名？",
+      "back": "核心直觉是让复制数据看起来只有一份，所有操作在起止之间某瞬原子生效且保持实时新鲜度。别名包括原子一致性、强一致性、即时一致性和外部一致性。",
+      "section": "sec_consistency_linearizability"
+    },
+    {
+      "front": "在验证线性一致性的时序图里（图 10-3 / 10-4），如果一个写操作还没返回 ok，为什么另一个客户端却已经不能再读到旧值了？",
+      "back": "因为在此之前已经有别的客户端读到了新值。只要新值被读到一次，说明写操作已在那一刻前原子生效，之后开始的任意读都必须看到新值或更新的值，时间线不能倒退。",
+      "section": "sec_consistency_lin_definition"
+    },
+    {
+      "front": "线性一致性和可串行化（Serializability）最核心的区别是什么？两者兼备叫什么？",
+      "back": "可串行化是事务隔离属性，管多对象但允许读旧快照；线性一致性是单对象的新鲜度保证，但不把操作组合成事务，防不住写偏差。两者兼备叫严格可串行化（strong-1SR）。",
+      "section": "sec_consistency_lin_definition"
+    },
+    {
+      "front": "列举必须依赖线性一致性的三个典型应用领域。",
+      "back": "1）单主选主与分布式锁租约（防脑裂）；2）写入时强制执行的硬性唯一性约束（用户名、余额、库存、抢座）；3）跨通道时序依赖（如先写文件存储再经消息队列触发转码）。",
+      "section": "sec_consistency_linearizability_usage"
+    },
+    {
+      "front": "为什么满足 w + r > n 的 Dynamo 风格无主仲裁依然不保证线性一致性？需要付出什么代价才能补救？",
+      "back": "网络延迟不定时，并发写期间可能先被 A 读到新值、随后被 B 从另两个节点读到旧值。补救须让读方等同步读修复、写前先读最大时间戳（且不用日历时钟 LWW），但仍做不出线性一致 CAS。",
+      "section": "sec_consistency_quorum_linearizable"
+    },
+    {
+      "front": "为什么说把 CAP 定理概括为“一致性、可用性、分区容错性三选二”有误导性？",
+      "back": "网络分区是必然会发生的故障而非可舍弃的选项。正常情况下系统可以同时线性一致又可用；只有发生分区时，才必须在保持线性一致（CP）和保持可用（AP）之间作出选择。",
+      "section": "the-cap-theorem"
+    },
+    {
+      "front": "PACELC 原则在 CAP 之外补充了什么？为什么说 CAP 框架对现代设计帮不上太多忙？",
+      "back": "PACELC 指出正常无分区（E）时也需在低延迟（L）与一致性（C）间取舍。CAP 和它都只考察单一线性一致和狭义反直觉的可用性，对延迟抖动（Attiya-Welch 下限）与常见非分区故障缺乏指导。",
+      "section": "the-cap-theorem"
+    },
+    {
+      "front": "为什么现代多核 CPU 上的 RAM 默认也不满足线性一致性？说明了什么？",
+      "back": "每个核心先读写私有缓存再异步写回主存以提升速度，除非使用内存屏障强制同步。同一机箱内没有分区问题，说明放弃线性一致性往往是为了常规性能而非容错。",
+      "section": "linearizability-and-network-delays"
+    },
+    {
+      "front": "分布式生成 ID 时，分片号段、预分块、随机 UUID v4 和 Snowflake/UUID v7 各有什么顺序局限？",
+      "back": "分片和预分块会因各节点进度不一导致后来消息拿到更小 ID；UUID v4 完全随机占 128 位；Snowflake/UUID v7 依赖易受 NTP 偏差与回拨影响的日历时钟，至多只能提供近似序。",
+      "section": "sec_consistency_logical"
+    },
+    {
+      "front": "逻辑时钟（Logical Clock）要满足哪三项核心要求？",
+      "back": "1）时间戳紧凑（几字节）且唯一；2）任意两个时间戳可比较构成全序；3）时间戳排序严格与“先发生（happens-before）”因果关系一致。",
+      "section": "sec_consistency_timestamps"
+    },
+    {
+      "front": "简述 Lamport 时间戳的推进规则和比较规则。",
+      "back": "戳是二元组（计数器, 节点 ID）。生成前本地计数器加一；看见更大的外部计数器时把本地推平到对方高度。比较时先比计数器，相同再按节点 ID 字典序定先后。",
+      "section": "lamport-timestamps"
+    },
+    {
+      "front": "混合逻辑时钟（HLC）相比纯 Lamport 时间戳解决了哪两个短板？它和向量时钟的区别是什么？",
+      "back": "HLC 引入物理微秒基底并防 NTP 回拨，既可近似按日期检索又缩小了未通信节点的数值落差。但 HLC 和 Lamport 都会给并发事件硬排先后；真要精准检测并发必须改用空间大得多的向量时钟。",
+      "section": "hybrid-logical-clocks"
+    },
+    {
+      "front": "为什么有了混合逻辑时钟甚至线性一致 ID 生成器，还是不能靠“谁时间戳小谁拿锁”来实现分布式锁？",
+      "back": "HLC 管不到跨库未通信的节点（图 10-10）；就算有了线性一致 ID，节点也必须收到全部可能发号节点的消息才能确定自己手里是最小号，一旦有节点宕机或断网，系统就会无限卡死。",
+      "section": "enforcing-constraints-using-logical-clocks"
+    },
+    {
+      "front": "TiDB/TiKV 的时间戳预言机（TSO）和 Google Spanner 分别怎样实现线性一致的 ID/时间戳分配？",
+      "back": "TSO 用单主复制持久化并提前批量预留号段来分摊刷盘延迟，崩溃最多跳号不重号；Spanner 利用高精度同步时钟返回置信区间，等待区间彻底过去后再返回，无需跨区网络往返。",
+      "section": "implementing-a-linearizable-id-generator"
+    },
+    {
+      "front": "什么是 FLP 不可能性结果？为什么现实系统仍然能跑得通共识算法？",
+      "back": "FLP 证明只要节点可能崩溃，纯异步网络里禁止时钟和超时的确定性算法就无法保证每次都能终止达成共识。现实算法允许靠超时怀疑故障（或用随机化）绕开这个限制，因而能稳定工作。",
+      "section": "sec_consistency_consensus"
+    },
+    {
+      "front": "单值共识的四个形式化属性是什么？哪些是安全属性，哪个是活性属性？",
+      "back": "一致同意（无人决定不同值）、完整性（定了不改）、有效性（决定必来自提议）是安全属性，任何故障下都绝不违背；终止（未崩溃节点必有决定）是活性属性，以严格多数节点存活为前提。",
+      "section": "single-value-consensus"
+    },
+    {
+      "front": "共享日志（全序广播）的五项属性是什么？它如何与单值共识互相转换？",
+      "back": "五项属性：最终追加、可靠交付、仅追加、一致性、有效性。第一条日志条目即可作为单值共识的决定；反之给日志的每个未来槽位各跑一次共识并按序交付即可构造共享日志。",
+      "section": "sec_consistency_shared_logs"
+    },
+    {
+      "front": "为什么“获取并增加”的共识数是 2，而线性一致读写寄存器的共识数是 1，CAS 和共享日志是 ∞？",
+      "back": "读写寄存器做不成双节点共识（1）；获取并增加在胜者未广播就崩溃时第三者无法知晓谁拿到了 0 也无法重选，只能解 2 节点共识（2）；CAS 与共享日志可让任意多节点安全判别最终胜者（∞）。",
+      "section": "fetch-and-add-as-consensus"
+    },
+    {
+      "front": "原子提交的五项属性比单值共识多了哪一项关键约束？如何互相归约？",
+      "back": "多了有效性与非平凡性：有一票中止则必须全局中止；全投提交且无超时则必须全局提交。节点互换投票后即可通过共识裁决；反之在法定人数节点上用单键 CAS 事务即可由原子提交推出共识。",
+      "section": "atomic-commitment-as-consensus"
+    },
+    {
+      "front": "主流共识算法如何解决“选主需要共识、共识又需要主”的鸡生蛋困境？",
+      "back": "只靠递增纪元编号保证“每个纪元内领导者唯一”（冲突时高纪元胜出），并做两轮法定人数有重叠的投票：第一轮选主，第二轮主写每条日志前确认无人见过更高纪元。",
+      "section": "from-single-leader-replication-to-consensus"
+    },
+    {
+      "front": "Raft 和 Paxos 在确保新领导者保留旧领导者已确认日志时，策略有什么不同？",
+      "back": "Raft 在选举阶段就限制：只有日志至少与多数追随者一样新的节点才有资格当选；Paxos 允许任意节点当选新主，但要求它在开始追加新条目之前先从其他节点补齐缺失的历史日志。",
+      "section": "subtleties-of-consensus"
+    },
+    {
+      "front": "共识系统为何没被所有数据库到处采用？列出主要代价。",
+      "back": "需要严格多数节点（容错 1 台至少 3 台，2 台至少 5 台）；每笔操作都要同步多数，节点越多越慢；分区时少数派阻塞；跨区延迟下超时极难调；单条不稳定链路甚至会让 Raft 陷入反复切主活锁。",
+      "section": "pros-and-cons-of-consensus"
+    },
+    {
+      "front": "ZooKeeper、etcd 等协调服务把共识算法与哪四项实用机制打包在一起？",
+      "back": "1）基于原子 CAS 的锁与租约；2）由日志序号派生的单调栅栏令牌（如 zxid、revision）；3）长会话心跳维持的故障检测与临时节点；4）键值变更的主动推送通知。",
+      "section": "sec_consistency_coordination"
+    },
+    {
+      "front": "为什么服务发现常不该直接依赖共识的强一致性读，ZooKeeper 又提供了什么节点来缓解？",
+      "back": "服务发现若挂掉会拖垮全站，高可用与低延迟比严格最新更关键，多层 DNS 缓存往往更适合。ZooKeeper 为此提供不参与共识投票的观察者（observer）副本，允许断网继续提供（略陈旧的）高吞吐读。",
+      "section": "service-discovery"
+    }
+  ],
+  "systems": [
+    { "name": "Apache ZooKeeper", "role": "基于 Zab 协议的经典开源协调服务，提供临时节点、监听通知、zxid 栅栏令牌与观察者读节点" },
+    { "name": "Apache Curator", "role": "封装在 ZooKeeper 客户端 API 之上的高层工具库，提供可靠的分布式锁、租约和选主模板" },
+    { "name": "etcd", "role": "基于 Raft 共识算法的高可用键值协调服务，Kubernetes 依赖其保存集群状态，v3 起默认线性一致读" },
+    { "name": "Consul", "role": "同样基于共识的协调与服务注册发现服务" },
+    { "name": "Google Chubby", "role": "最早奠定现代协调服务形态（锁、租约、会话心跳与 Paxos 基础）的 Google 内部锁服务" },
+    { "name": "Oracle RAC", "role": "多节点共享磁盘集群数据库，在事务关键路径上细粒度使用线性一致的磁盘页锁并配专用集群互连网" },
+    { "name": "Riak", "role": "Dynamo 风格无主复制键值库，因性能代价而未默认提供确保线性一致性的同步读修复" },
+    { "name": "Cassandra / ScyllaDB", "role": "无主复制数据库，虽支持仲裁读同步读修复，但因基于日历时钟的 LWW 而通常不线性一致" },
+    { "name": "CockroachDB", "role": "采用混合逻辑时钟（HLC）与共识实现的分布式数据库，提供可串行化隔离但未提供严格可串行化" },
+    { "name": "TiDB / TiKV (Percolator)", "role": "受 Google Percolator 启发使用批量预留复制的单主时间戳预言机（TSO）生成线性一致递增时间戳" },
+    { "name": "Google Spanner", "role": "靠高精度同步时钟与置信区间等待，在无需跨区通信的前提下分配全局线性一致时间戳与实现严格可串行化" },
+    { "name": "Apache Kafka", "role": "消息与日志流系统，在开启非同步副本选举（unclean leader election）时以牺牲共识不丢数保证来换取可用性" },
+    { "name": "Apache BookKeeper", "role": "专用于高吞吐复制服务内部快速变化状态的分布式日志存储工具" },
+    { "name": "Kubernetes / Spark / Flink", "role": "代表性基础设施：Kubernetes 依赖 etcd，Spark 和 Flink 高可用模式依赖后台 ZooKeeper 做协调" },
+    { "name": "Twitter Snowflake / ULID / UUID v7", "role": "将 NTP 日历时间戳放在高位并拼接分片号或随机位的分布式唯一 ID 方案，只提供近似时间顺序" }
+  ],
+  "demoIdeas": [
+    {
+      "title": "线性一致性时序线与无主仲裁竞态演示",
+      "section": "sec_consistency_lin_definition",
+      "description": "复现图 10-4 与图 10-6 的交互时间轴：让用户拖动客户端 A/B/C 的请求起止条并选择各个读/写/CAS 原子生效竖线，实时高亮“先读到新值后别人却退回旧值”的倒退连线；可一键切换到 n=3、w=3、r=2 的无主仲裁网络延迟模拟，直观看到即使满足 w+r>n 仍会违背线性一致性。"
+    },
+    {
+      "title": "Lamport 时钟、HLC 与跨库照片权限泄露实验室",
+      "section": "sec_consistency_linearizable_id",
+      "description": "对应图 10-9 与图 10-10：在左半屏演示节点间发消息如何推进 Lamport/HLC 计数器并生成严格全序；在右半屏让用户用笔记本改账户私密、用手机传照片，观察未通信的两个 HLC 分库如何打出倒挂时间戳并让访客 MVCC 快照意外看见私密照，随后切换单主 TSO 或 Spanner 置信区间等待观察修复效果。"
+    },
+    {
+      "title": "共识纪元编号与两轮重叠投票容错模拟器",
+      "section": "from-single-leader-replication-to-consensus",
+      "description": "展示 5 节点共识集群中的领导者选举与日志追加两轮投票：让用户手动挂掉旧主或制造网络分区与假死旧主复活，直观观察“纪元编号递增”、“选主法定人数与写日志法定人数必须至少重合 1 个节点”如何精准拦截旧主写入、以及多数派存活保证终止而少数派阻塞的全过程。"
+    }
+  ]
+}

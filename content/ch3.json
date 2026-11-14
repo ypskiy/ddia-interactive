@@ -1,0 +1,957 @@
+{
+  "id": "ch3",
+  "num": 3,
+  "part": "I",
+  "title": "数据模型与查询语言",
+  "titleEn": "Data Models and Query Languages",
+  "tagline": "选对数据模型与查询语言，决定代码怎么写、系统有多好改",
+  "coreQuestions": [
+    "关系模型、文档模型和图数据模型各自适合处理怎样的关联结构？",
+    "什么时候该把数据规范化存 ID，什么时候该反规范化直接冗余？",
+    "为什么声明式查询语言比手写命令式遍历更容易长期优化和并行？",
+    "读写需求冲突时，如何用事件溯源与 CQRS 拆开写入模型和读取视图？"
+  ],
+  "summary": "数据模型分多层抽象，每一层用清晰接口隐藏下层复杂度。本章从关系模型与文档模型的争论切入，拆解阻抗不匹配、一对多与多对多关联、规范化与反规范化的取舍，以及读时与写时模式、存储局部性的权衡。随后对比属性图（Cypher）、三元组（RDF/SPARQL）、Datalog 与 SQL 递归查询在多跳图遍历上的差异，并辨析面向前端的 GraphQL。最后介绍把写和读彻底拆开的事件溯源与 CQRS，以及服务机器学习和科学计算的数据框与多维数组。",
+  "takeaways": [
+    "数据模型没有绝对优劣：一对多（或一对少）的树状数据适合文档模型，大量多对多关联且跳数不固定时适合图模型，常规多对多和商业分析仍是关系模型的主场。",
+    "规范化写快读慢、省空间且只有一份真相；反规范化读快写慢，把连接成本前移到写入和同步流程，最优解往往是按字段变化频率混搭。",
+    "文档数据库并非真正“无模式”，而是读时模式（类似动态类型检查）；关系数据库是写时模式（类似静态类型检查），各有模式迁移和历史包袱的代价。",
+    "存储局部性只在每次需要加载整份文档时占优；若频繁对大文档做局部小改，整份加载与重写反而拖慢性能。",
+    "声明式查询语言（SQL、Cypher、SPARQL、Datalog）只声明结果条件而不规定执行步骤，让数据库引擎可以无痛升级优化器并自动并行。",
+    "用关系表和 WITH RECURSIVE 可以模拟图遍历，但 4 行 Cypher 往往对应 30 多行 SQL，选错模型会直接拉高查询和维护复杂度。",
+    "事件溯源用不可变事件日志做权威写入源，配合 CQRS 按需派生多个物化视图，能大幅提升可审计性和功能演化能力，但要小心外部非确定性依赖与 GDPR 删除难题。"
+  ],
+  "sections": [
+    {
+      "id": "sec_datamodels_history",
+      "gist": "关系模型统治结构化存储数十年，NoSQL 则把 JSON 文档模型推向主流。",
+      "points": [
+        "Edgar Codd 于 1970 年提出关系模型，把数据组织为无序元组的集合（表和行），80 年代中期成为主流。",
+        "网状、层次、对象和 XML 数据库陆续挑战过关系模型但均未普及，反倒是 SQL 不断吸收 JSON 和图能力。",
+        "2010 年代的 NoSQL 与 NewSQL 浪潮逐渐淡出标签，但留下了模式灵活性和以 JSON 为代表的文档模型。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_datamodels_document",
+      "gist": "面向对象代码与二维关系表之间存在模型断层，即对象关系不匹配。",
+      "points": [
+        "应用层习惯对象树与指针，关系库则是扁平的表、行、列，两者之间必须加转换层。",
+        "这种摩擦常称为阻抗不匹配，借自电子学中电路输入输出阻抗不匹配会导致信号反射的概念。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "object-relational-mapping-orm",
+      "gist": "ORM 省掉 CRUD 样板代码，但掩盖不了差异且易踩 N+1 查询。",
+      "points": [
+        "ORM 只擅长关系型 OLTP，跨库（搜索、图、NoSQL）和数据分析仍得直面底层数据表示。",
+        "在循环里逐条加载关联对象会触发 N+1 查询，比一次 SQL JOIN 慢得多，需要显式开启预加载。",
+        "在简单 CRUD 映射、查询结果缓存和模式迁移管理上，ORM 依然有工程价值。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "the-document-data-model-for-one-to-many-relationships",
+      "gist": "一对多（特别是一对少）树状结构天然贴合 JSON 文档，一次读取就能拿全。",
+      "points": [
+        "简历中的职位、学历和联系方式是一对多关系，关系模型要拆到多张外键子表，JSON 文档则直接内嵌。",
+        "文档内嵌结构接近应用对象且读取局部性好，省去多次单表查询或复杂多表连接。",
+        "只有“一对少”适合内嵌；若子项多到成千上万（如热帖评论），拆成关系表更合适。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_datamodels_normalization",
+      "gist": "存 ID 还是存文本即规范化取舍，关系库靠 JOIN 还原 ID。",
+      "points": [
+        "把地区、组织等文本抽成标准表并用无意义 ID 引用，能统一格式、消歧、集中更新、本地化并强化搜索。",
+        "规范化把人类可读文本只存一份，避免多副本修改遗漏和不一致，代价是展示时要靠 JOIN 多查一次。",
+        "MongoDB 虽支持聚合管道 $lookup，但早年文档库弱连接的特性常使开发者倾向反规范化。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "trade-offs-of-normalization",
+      "gist": "规范化写快读慢、省空间，反规范化读快写慢，通常需要权衡更新频率。",
+      "points": [
+        "反规范化把连接成本转嫁到写入阶段，属于一种衍生数据，必须靠跨文档原子事务或流处理保持副本一致。",
+        "OLTP 与中小规模系统常偏好规范化，批量导入、主打只读的分析系统则偏好反规范化。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "denormalization-in-the-social-networking-case-study",
+      "gist": "高并发服务不必二选一：X 时间线只反规范化 ID，读时再并行补全易变字段。",
+      "points": [
+        "X 的物化首页时间线不存帖子正文、点赞数和头像，只存帖子 ID 与作者 ID，因为统计数字和资料变化太快。",
+        "读取时按 ID 批量查回正文和最新资料（补全 ID），开销容易并行且与关注数和粉丝数无关。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_datamodels_many_to_many",
+      "gist": "多对一和多对多关系一旦出现，树状文档就会碎成跨文档引用网，还是关系模型顺手。",
+      "points": [
+        "把公司和学校也建为独立实体后，用户与组织构成多对多关系，关系库用关联表（连接表）连接两边主键。",
+        "多对多常需要双向查询；为防双向冗余写岔，应只存一处规范化关系并在两列上各自建立二级索引。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_datamodels_analytics",
+      "gist": "数据仓库常用星型、雪花或一张大表组织事实与维度，因历史只读而敢大胆反规范化。",
+      "points": [
+        "中心事实表按最细粒度记录每次事件（如每件商品销售），周围维度表描述事件的时间、地点、商品和客户属性。",
+        "雪花模式进一步拆分维度表更规范化，但星型模式连接少、更受分析师欢迎；一张大表（OBT）干脆预连所有维度。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_datamodels_document_summary",
+      "gist": "整树加载、可拖拽排序用文档很爽，但需要直接引用嵌套子项时关系模型更稳。",
+      "points": [
+        "把天然的树状结构拆散进多张关系表会带来繁琐模式和胶水代码。",
+        "文档模型难以直接用 ID 引用内部嵌套元素，但在保存用户可拖拽重排序列表时只需覆盖 JSON 数组即可。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_datamodels_schema_flexibility",
+      "gist": "文档库不是无模式而是读时模式，适合异构数据；结构一致时写时模式更安全。",
+      "points": [
+        "读时模式像动态类型检查，改字段名无需停机跑全表更新，但所有读取代码必须长期兼容旧格式。",
+        "写时模式像静态类型检查，靠 ALTER TABLE 迁移大表重写开销大，实践中也常靠先加空列懒回填来折中。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_datamodels_document_locality",
+      "gist": "整块存储的局部性能加速整份文档读取，但大文档的局部频繁读写反而浪费 I/O。",
+      "points": [
+        "BSON/JSON 连续存放减少多表寻道，前提是一次读取文档的大部分内容且文档保持较小体积。",
+        "Spanner 的交错表、Oracle 的索引集群表、Bigtable 的列族同样能在关系或宽列模型里实现存储局部性。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "query-languages-for-documents",
+      "gist": "文档查询各有流派，MongoDB 聚合管道大致对应 SQL 的子集。",
+      "points": [
+        "XML 有 XPath/XQuery，JSON 有 JSON Pointer/JSONPath，MongoDB 则提供基于 JSON 语法的聚合管道。",
+        "按月统计鲨鱼观测量的 SQL 与聚合管道逻辑等价，都是声明式表达，差异主要在语法口味。"
+      ],
+      "importance": 1
+    },
+    {
+      "id": "convergence-of-document-and-relational-databases",
+      "gist": "关系数据库与文档数据库正双向靠拢，把两者结合在同一个库里用最顺手。",
+      "points": [
+        "主流关系库增加了 json/jsonb 类型和内部路径索引，文档库则补上了连接、二级索引和声明式查询。",
+        "Codd 在 1970 年原论文里就设想过单元格嵌套子表的“非简单域”，与如今的 JSON 支持一脉相承。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_datamodels_graph",
+      "gist": "当多对多关联稠密且跨越任意多种实体时，图数据模型比关系和文档更自然。",
+      "points": [
+        "图由顶点和边组成，既能建社交、网页、路网等同质图，也能统一存 Facebook 社交图谱或知识图谱这类异质数据。",
+        "底层常见邻接表（利遍历）与邻接矩阵（利机器学习），主流产品分为属性图和三元组存储两大流派。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "id56",
+      "gist": "属性图给顶点和边都贴上标签与键值属性，等价于两张泛化了的关系表。",
+      "points": [
+        "用 vertices 和 edges 两张带 jsonb 的表就能表达属性图，只要对 tail_vertex 和 head_vertex 建索引就能高效双向遍历。",
+        "图可以无痛容纳参差不齐的行政区划层级和增量新关系，但一条边只能连两个顶点，多元关系需转成中间节点或超图。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "id57",
+      "gist": "Cypher 用箭头模式和 *0.. 语法，几行就能写完多跳图遍历。",
+      "points": [
+        "Cypher 已标准化为 openCypher，箭头写法直接对应有向边和方向过滤。",
+        "作为声明式语言，优化器可自由选择从人物顶点顺查，或先按地点索引定位国家再逆向沿入边收拢结果。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "id58",
+      "gist": "SQL 靠递归 CTE 能查变长路径，但 4 行 Cypher 要写 31 行。",
+      "points": [
+        "图遍历在写查询时跳数未知，无法写死固定次数的 JOIN，必须借助递归公用表表达式。",
+        "SQL 版还需顾虑环路检测与遍历策略；目前 SQL 标准正引入融合 Cypher 思想的 GQL 图查询语言。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "id59",
+      "gist": "三元组存储把世界拆成（主语，谓语，宾语），用同一套形式表示属性和边。",
+      "points": [
+        "宾语是原始值时，谓语代表属性键；宾语是另一个顶点时，谓语代表有向边标签。",
+        "Turtle 是可读性良好的文本写法，实际系统常附带图 ID 或事务 ID 构成四元组或五元组，技术根基源自语义网。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "the-rdf-data-model",
+      "gist": "RDF 用 URI 做命名空间，使跨来源合并三元组数据时不会因为词义冲突而撞车。",
+      "points": [
+        "Turtle 与更冗长的 RDF/XML 只是 RDF 模型的不同编码，可用 Apache Jena 等工具无损互转。",
+        "谓语使用完整 URI（可配合前缀简写）作命名空间标识，并不要求这些 URL 真的能通过网络访问。"
+      ],
+      "importance": 1
+    },
+    {
+      "id": "the-sparql-query-language",
+      "gist": "SPARQL 是 RDF 的图查询语言，Cypher 语法正借鉴于它。",
+      "points": [
+        "SPARQL 用问号变量和属性路径运算符（如 :bornIn / :within*）同时匹配属性与变长边。",
+        "由于 RDF 把属性和边统一视为谓语，两者在查询里遵循同一套语法。"
+      ],
+      "importance": 1
+    },
+    {
+      "id": "id62",
+      "gist": "Datalog 站在关系模型之上，靠可递归调用的规则逐步推导虚拟表来解决图查询。",
+      "points": [
+        "数据表现为表中的事实行，查询通过 :- 规则把底层事实一步步推导出派生虚拟表。",
+        "规则可以调用自身实现递归路径查找，体验接近将复杂查询拆成可组合的小函数。"
+      ],
+      "importance": 1
+    },
+    {
+      "id": "id63",
+      "gist": "GraphQL 按需取 JSON，刻意禁递归防 DoS，底层存储不限。",
+      "points": [
+        "客户端自己声明要哪些嵌套字段，甚至允许冗余返回被回复消息正文，换取前端开发极简和免改服务端 API。",
+        "因查询来自不可信客户端，GraphQL 禁止无界递归和未开放的任意搜索，服务端可基于任意数据库或网关转调实现。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_datamodels_events",
+      "gist": "事件溯源用不可变追加日志做唯一写真相，CQRS 从中派生多个独立读优化视图。",
+      "points": [
+        "用户请求作为命令先做校验，通过后转为过去时不可变事件落盘；消费事件的物化视图必须按严格顺序处理且不可拒绝事件。",
+        "优势是业务语义清晰、视图出错可清空重算、天然审计留痕、新功能好扩展；缺点是外部汇率非确定性、GDPR 删数据难与防重放副作用。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_datamodels_dataframes",
+      "gist": "数据框用命令式 API 整理数据并转为稀疏矩阵，打通机器学习计算。",
+      "points": [
+        "数据科学家在本机通过链式命令把关系表透视为上万列的稀疏矩阵，非数值列则通过缩放或独热编码转换。",
+        "除 pandas、Spark 等数据框工具外，TileDB 等数组数据库专门承载遥感栅格、医学影像和金融时间序列。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "summary",
+      "gist": "不同模型各有主战场：模型可以互相模拟但往往很别扭，各数据库也在不断跨界融合。",
+      "points": [
+        "关系、文档、图、数据框和事件溯源各自回应不同的数据结构、读写模式与演进诉求。",
+        "书中还点出了基因组序列相似性搜索（GenBank）、复式记账账本（TigerBeetle）和全文/向量检索等专用模型。"
+      ],
+      "importance": 3
+    }
+  ],
+  "concepts": [
+    {
+      "id": "relational-model",
+      "name": "关系模型",
+      "en": "Relational Model",
+      "aliases": ["关系数据库"],
+      "def": "由 Edgar Codd 于 1970 年提出，将数据组织成由无序元组（行）构成的关系（表）集合。",
+      "detail": "关系模型擅长处理规范化数据和多对一、多对多关联，借助声明式语言 SQL 和查询优化器屏蔽底层物理布局。几十年来多次击败竞争模型并不断吸收 JSON 与图查询能力，至今仍是事务处理和数据仓库的支柱。",
+      "section": "sec_datamodels_history",
+      "importance": 3,
+      "systems": ["PostgreSQL", "MySQL", "Oracle", "Google Spanner"]
+    },
+    {
+      "id": "document-model",
+      "name": "文档模型",
+      "en": "Document Model",
+      "aliases": ["文档数据库"],
+      "def": "以自包含文档（通常为 JSON 或 XML）为单位存储树状嵌套数据的通用数据模型。",
+      "detail": "文档模型最初由 NoSQL 运动推开，贴近面向对象语言中的内存结构，能把一对多关系收拢在一起提升读取局部性。它通常采用读时模式，但不擅长直接引用文档内部子项和表达复杂的多对多关系。",
+      "section": "sec_datamodels_history",
+      "importance": 3,
+      "systems": ["MongoDB", "Couchbase", "RethinkDB"]
+    },
+    {
+      "id": "declarative-query-language",
+      "name": "声明式查询语言",
+      "en": "Declarative Query Language",
+      "aliases": ["声明式查询"],
+      "def": "只需描述期望数据的条件与转换方式，而不必指明具体索引选择和执行步骤的查询语言。",
+      "detail": "SQL、Cypher、SPARQL 和 Datalog 都是声明式语言。它们比命令式算法代码更简洁，更重要的是隐藏引擎实现细节，让数据库能在不修改查询语句的情况下升级优化器并自动在多核或多机上并行执行。",
+      "section": "query-languages-for-documents",
+      "importance": 3,
+      "systems": ["PostgreSQL", "Neo4j", "Apache Jena", "Datomic"]
+    },
+    {
+      "id": "object-relational-mismatch",
+      "name": "对象关系不匹配",
+      "en": "Object-Relational Mismatch",
+      "aliases": ["阻抗不匹配"],
+      "def": "面向对象代码中的嵌套对象结构与关系数据库中扁平表、行、列模型之间的结构断层。",
+      "detail": "应用层内存中的对象树要存进关系表时，往往必须加一层繁琐的转换代码。这种摩擦借用电子学名词称为阻抗不匹配，是推动 ORM 框架流行以及开发者转向 JSON 文档模型的重要原因。",
+      "section": "sec_datamodels_document",
+      "importance": 2,
+      "systems": ["ActiveRecord", "Hibernate"]
+    },
+    {
+      "id": "orm",
+      "name": "对象关系映射",
+      "en": "Object-Relational Mapping",
+      "aliases": ["ORM"],
+      "def": "在应用代码对象与关系数据库表之间自动完成转换、减少样板代码的中间框架。",
+      "detail": "ActiveRecord、Hibernate 等框架能包办简单 CRUD 映射、查询缓存和模式迁移，但无法彻底消除对象与关系模型的差异。它不覆盖搜索引擎或分析管道，深度定制代价高，且极易在遍历关联对象时写出 N+1 查询问题。",
+      "section": "object-relational-mapping-orm",
+      "importance": 2,
+      "systems": ["ActiveRecord", "Hibernate"]
+    },
+    {
+      "id": "normalization",
+      "name": "规范化",
+      "en": "Normalization",
+      "aliases": [],
+      "def": "对人有意义的信息全库只存一份，其他位置统一通过无意义标识符（ID）引用的建模原则。",
+      "detail": "使用 ID 引用能统一拼写格式、消除地名等歧义、便于集中修改与多语言本地化。规范化让写入快速且不怕副本写岔，但读取展示时必须执行连接把 ID 还原成人类可读信息，更常用于 OLTP 和中小规模系统。",
+      "section": "sec_datamodels_normalization",
+      "importance": 3,
+      "systems": ["PostgreSQL", "MySQL"]
+    },
+    {
+      "id": "denormalization",
+      "name": "反规范化",
+      "en": "Denormalization",
+      "aliases": [],
+      "def": "把相关属性直接冗余复制到多条记录中，以空间和写入更新代价换取读取时减少连接。",
+      "detail": "反规范化常出现在文档模型和面向分析的数据仓库中，本质上是提前计算好的衍生数据。它读得快、少跳转，但文本或状态修改时必须更新全部副本，在缺乏原子事务或同步流处理时容易产生数据不一致。",
+      "section": "sec_datamodels_normalization",
+      "importance": 3,
+      "systems": ["MongoDB", "X (Twitter)"]
+    },
+    {
+      "id": "join",
+      "name": "连接",
+      "en": "Join",
+      "aliases": ["JOIN"],
+      "def": "根据共同字段（如外键与主键）把来自不同表或集合的关联记录在查询时合并到一起的操作。",
+      "detail": "关系数据库原生擅长执行连接以还原规范化存储的 ID；早期文档库对连接支持较弱，需在应用层多次查询拼接，或用 MongoDB 的 $lookup 算子完成。社交网络等服务读取时间线时的 ID 补全本质也是在应用层做并行连接。",
+      "section": "sec_datamodels_normalization",
+      "importance": 3,
+      "systems": ["PostgreSQL", "MongoDB"]
+    },
+    {
+      "id": "star-schema",
+      "name": "星型模式",
+      "en": "Star Schema",
+      "aliases": [],
+      "def": "以一张记录原子事件的事实表为中心，四周直接环绕多张外键维度表的数据仓库模式。",
+      "detail": "因表间连线形状像星芒而得名。与雪花模式相比，星型模式把层级属性直接放进同一张维度表，减少查询时的连接层数，深受业务分析师欢迎。",
+      "section": "sec_datamodels_analytics",
+      "importance": 2,
+      "systems": ["数据仓库"]
+    },
+    {
+      "id": "snowflake-schema",
+      "name": "雪花模式",
+      "en": "Snowflake Schema",
+      "aliases": [],
+      "def": "星型模式的更规范化变体，把维度表里的属性进一步拆分成多层子维度表。",
+      "detail": "例如将品牌和品类从产品维度表中抽出单独建表并以外键引用。雪花模式冗余更少、结构更规范，但查询需要连接更多张表，实际业务分析中通常不如星型模式常用。",
+      "section": "sec_datamodels_analytics",
+      "importance": 2,
+      "systems": ["数据仓库"]
+    },
+    {
+      "id": "fact-table",
+      "name": "事实表",
+      "en": "Fact Table",
+      "aliases": [],
+      "def": "位于星型或雪花模式中央的表，每一行代表特定时刻发生的一起最细粒度事件。",
+      "detail": "例如零售业里每件售出商品占一行，或网站一次点击占一行。事实表可能积累至数 PB 规模、宽达数百列，既包含售价、数量等度量属性，也包含指向各维度表的外键。",
+      "section": "sec_datamodels_analytics",
+      "importance": 2,
+      "systems": ["数据仓库"]
+    },
+    {
+      "id": "dimension-table",
+      "name": "维度表",
+      "en": "Dimension Table",
+      "aliases": [],
+      "def": "星型或雪花模式中围绕事实表的辅助表，描述事件发生在谁、什么、何地、何时和何因。",
+      "detail": "维度表通常也包含大量分析属性，例如产品 SKU、品牌、门店面积或是否设面包房，甚至常为日期单独建表以标记节假日，方便与平日销量对比。",
+      "section": "sec_datamodels_analytics",
+      "importance": 2,
+      "systems": ["数据仓库"]
+    },
+    {
+      "id": "schema-on-read",
+      "name": "读时模式",
+      "en": "Schema-on-Read",
+      "aliases": [],
+      "def": "数据库不在写入时强制约束数据结构，而由读取代码隐式假定并解释数据格式的方式。",
+      "detail": "常被误称为“无模式”，实质类似编程语言的动态类型检查。修改字段格式时可直接写入新结构并在读代码里兼容旧文档，特别适合异构对象集合或受不可控外部系统影响的场景，但老格式历史包袱长期存在。",
+      "section": "sec_datamodels_schema_flexibility",
+      "importance": 3,
+      "systems": ["MongoDB", "Couchbase"]
+    },
+    {
+      "id": "schema-on-write",
+      "name": "写时模式",
+      "en": "Schema-on-Write",
+      "aliases": [],
+      "def": "明确定义数据模式并由数据库在写入瞬间强制校验，不符合规则的写入一律拒绝。",
+      "detail": "传统关系数据库采用写时模式，类似静态语言的编译期类型检查。当记录结构本应整齐划一时，它是有效的护栏；但对超大表执行全表列重写类的模式迁移会相当缓慢，运维挑战较大。",
+      "section": "sec_datamodels_schema_flexibility",
+      "importance": 3,
+      "systems": ["PostgreSQL", "MySQL", "Oracle"]
+    },
+    {
+      "id": "data-locality",
+      "name": "数据局部性",
+      "en": "Data Locality",
+      "aliases": ["存储局部性"],
+      "def": "把经常一起访问的相关数据在物理存储上连续排放在一起，以减少磁盘寻道和多次查找。",
+      "detail": "JSON/BSON 文档天生聚成连续字节块，一次读取即可取回整棵树；但若频繁读写大文档里的极小部分，整份加载和重写反而得不偿失。Spanner 交错表、Oracle 集群表和 Bigtable 列族也能提供类似局部性。",
+      "section": "sec_datamodels_document_locality",
+      "importance": 3,
+      "systems": ["MongoDB", "Google Spanner", "Oracle", "HBase"]
+    },
+    {
+      "id": "graph-data-model",
+      "name": "图数据模型",
+      "en": "Graph Data Model",
+      "aliases": ["图模型"],
+      "def": "以顶点（实体）和边（关系）为基础构建网状数据结构，专长表达密集的多对多关联。",
+      "detail": "既可表达社交网络、网页和路网等同质图，也能在同一个库里混存人物、地点、活动和食物等异质信息。图模型主流分为属性图和三元组存储两大阵营，底层常用邻接表或邻接矩阵表示。",
+      "section": "sec_datamodels_graph",
+      "importance": 3,
+      "systems": ["Neo4j", "Amazon Neptune", "Memgraph", "KùzuDB"]
+    },
+    {
+      "id": "property-graph",
+      "name": "属性图",
+      "en": "Property Graph",
+      "aliases": ["带标签属性图"],
+      "def": "每个顶点和每条有向边都带有唯一 ID、类型标签以及键值对属性的图模型。",
+      "detail": "属性图在逻辑上等价于带尾顶点和头顶点索引的顶点表与边表，支持从任意顶点高效双向遍历。连接不受预定义模式限制，也能混存异质实体，但一条边只能连两个顶点，多元关系需引入中间顶点或超图。",
+      "section": "id56",
+      "importance": 2,
+      "systems": ["Neo4j", "Memgraph", "KùzuDB", "Amazon Neptune"]
+    },
+    {
+      "id": "cypher",
+      "name": "Cypher",
+      "en": "Cypher",
+      "aliases": ["openCypher"],
+      "def": "面向属性图的声明式查询语言，用直观的 ASCII 箭头模式匹配顶点和变长路径。",
+      "detail": "最早为 Neo4j 设计，现已演化为开放标准 openCypher。像 :WITHIN*0.. 这样的写法只需几行就能完成任意跳数的图遍历，而等价的递归 SQL 往往需要几十行，且优化器可自由挑选正向或反向索引遍历计划。",
+      "section": "id57",
+      "importance": 2,
+      "systems": ["Neo4j", "Memgraph", "KùzuDB", "Apache AGE", "Amazon Neptune"]
+    },
+    {
+      "id": "triple-store",
+      "name": "三元组存储",
+      "en": "Triple Store",
+      "aliases": [],
+      "def": "把所有数据拆成（主语，谓语，宾语）三段式陈述来保存图结构信息的数据库模型。",
+      "detail": "主语相当于图顶点，宾语若是原始值则谓语为属性键，若是另一顶点则谓语为有向边标签。实际系统常加上图 ID 或事务 ID 构成四元组或五元组，与属性图表达能力接近。",
+      "section": "id59",
+      "importance": 2,
+      "systems": ["Datomic", "AllegroGraph", "Blazegraph", "Amazon Neptune"]
+    },
+    {
+      "id": "rdf",
+      "name": "RDF",
+      "en": "Resource Description Framework",
+      "aliases": ["资源描述框架"],
+      "def": "源自语义网的通用三元组数据模型，主语、谓语、宾语常以 URI 作为命名空间。",
+      "detail": "RDF 旨在让互联网上不同来源的数据合并时不致发生词义冲突，支持 Turtle、RDF/XML、JSON-LD 等多种可互转序列化格式。",
+      "section": "the-rdf-data-model",
+      "importance": 2,
+      "systems": ["Apache Jena", "OpenLink Virtuoso"]
+    },
+    {
+      "id": "sparql",
+      "name": "SPARQL",
+      "en": "SPARQL Protocol and RDF Query Language",
+      "aliases": [],
+      "def": "用于查询 RDF 三元组存储的声明式图查询语言，Cypher 的模式匹配语法借鉴了它。",
+      "detail": "因为 RDF 把属性和边一视同仁视为谓语，SPARQL 用统一的三元组模式和路径通配符（如 :within*）即可同时匹配属性和变长路径。",
+      "section": "the-sparql-query-language",
+      "importance": 2,
+      "systems": ["Amazon Neptune", "Apache Jena", "Blazegraph", "AllegroGraph", "OpenLink Virtuoso"]
+    },
+    {
+      "id": "datalog",
+      "name": "Datalog",
+      "en": "Datalog",
+      "aliases": [],
+      "def": "源自 Prolog 的逻辑查询语言，基于关系表事实与可递归调用的推导规则构建查询。",
+      "detail": "Datalog 不像 SQL 或 Cypher 一步写出 SELECT，而是用规则从基础事实逐层生成虚拟派生表，规则调用自身即可简洁表达图里的递归可达性遍历。",
+      "section": "id62",
+      "importance": 2,
+      "systems": ["Datomic", "LogicBlox", "CozoDB", "LIquid"]
+    },
+    {
+      "id": "graphql",
+      "name": "GraphQL",
+      "en": "GraphQL",
+      "aliases": [],
+      "def": "让客户端按需指定返回 JSON 树形结构与字段的声明式接口查询语言。",
+      "detail": "GraphQL 允许移动端或 Web 前端直接调整所需数据形状而无需改动服务端 API，且常通过字段内嵌冗余换取前端渲染简单。为防来自不可信客户端的 DoS 攻击，它刻意禁止递归查询和任意未开放搜索，后端可对接任意数据库。",
+      "section": "id63",
+      "importance": 2,
+      "systems": ["GraphQL 网关", "REST / gRPC 内部服务"]
+    },
+    {
+      "id": "event-sourcing",
+      "name": "事件溯源",
+      "en": "Event Sourcing",
+      "aliases": [],
+      "def": "把不可变、仅追加的事件日志作为权威数据源，用过去时事件记录每次状态变化的建模方式。",
+      "detail": "请求先作为命令被校验，成立后转为不可拒绝的客观事件记入日志，再从中按顺序派生物化视图。它语义清晰、自带审计留痕、支持视图 bug 修复后重算，但需谨慎处理外部汇率等非确定性输入、GDPR 删数据与副作用防重放。",
+      "section": "sec_datamodels_events",
+      "importance": 3,
+      "systems": ["EventStoreDB", "MartenDB", "Axon Framework", "Apache Kafka"]
+    },
+    {
+      "id": "cqrs",
+      "name": "CQRS",
+      "en": "Command Query Responsibility Segregation",
+      "aliases": ["命令查询职责分离"],
+      "def": "把只负责写入的数据模型与多个各自优化的只读派生视图（读模型）彻底拆开的架构原则。",
+      "detail": "在复杂业务里很难设计出同时满足高并发写入和多样查询的单一模型。CQRS 常与事件溯源搭配，由写路径生成规范可靠的事件流，再异步更新落地在不同引擎甚至纯内存里的专用物化视图。",
+      "section": "sec_datamodels_events",
+      "importance": 3,
+      "systems": ["EventStoreDB", "MartenDB", "Axon Framework"]
+    },
+    {
+      "id": "dataframe",
+      "name": "数据框",
+      "en": "Dataframe",
+      "aliases": [],
+      "def": "面向数据探索、统计与机器学习的二维表格数据抽象，习惯用命令式链式步骤整理数据。",
+      "detail": "pandas、R、Spark 等提供的数据框看起来像关系表，支持筛选、分组和 merge 连接，但允许逐步原地变形，并能轻松透视成上万列的稀疏数值矩阵（配合独热编码处理枚举），把关系记录转成线性代数输入。",
+      "section": "sec_datamodels_dataframes",
+      "importance": 2,
+      "systems": ["pandas", "R", "Apache Spark", "Dask", "ArcticDB"]
+    }
+  ],
+  "relations": [
+    { "from": "relational-model", "to": "document-model", "type": "contrasts", "label": "扁平表与多对多连接对比树状自包含文档" },
+    { "from": "relational-model", "to": "graph-data-model", "type": "contrasts", "label": "固定跳数表连接对比任意多跳网状遍历" },
+    { "from": "document-model", "to": "graph-data-model", "type": "contrasts", "label": "低耦合树结构对比高密度多对多关系网" },
+    { "from": "object-relational-mismatch", "to": "orm", "type": "causes", "label": "对象与关系表断层催生了 ORM 框架" },
+    { "from": "object-relational-mismatch", "to": "document-model", "type": "causes", "label": "希望减少对象转换摩擦推动了文档模型流行" },
+    { "from": "document-model", "to": "data-locality", "type": "enables", "label": "文档连续编码存储带来整树读取局部性" },
+    { "from": "document-model", "to": "schema-on-read", "type": "uses", "label": "文档数据库通常采用读时隐式解释结构" },
+    { "from": "relational-model", "to": "schema-on-write", "type": "uses", "label": "传统关系数据库在写入时强制校验表模式" },
+    { "from": "schema-on-read", "to": "schema-on-write", "type": "contrasts", "label": "动态读时解释对比静态写时强制校验" },
+    { "from": "schema-on-read", "to": "schema-evolution", "type": "related", "label": "读时模式免全表迁移但让读代码背负旧格式" },
+    { "from": "normalization", "to": "denormalization", "type": "contrasts", "label": "单一权威副本写快读慢对比冗余副本读快写慢" },
+    { "from": "normalization", "to": "join", "type": "uses", "label": "规范化存 ID 后需靠连接还原可读信息" },
+    { "from": "denormalization", "to": "derived-data", "type": "is-a", "label": "冗余副本本质是从权威源同步的衍生数据" },
+    { "from": "denormalization", "to": "atomicity", "type": "uses", "label": "多副本同步更新需要跨记录原子性或流同步防写岔" },
+    { "from": "relational-model", "to": "join", "type": "implements", "label": "关系数据库原生支持高效多表连接" },
+    { "from": "relational-model", "to": "secondary-index", "type": "uses", "label": "关联表靠双侧列索引实现多对多双向快查" },
+    { "from": "star-schema", "to": "relational-model", "type": "uses", "label": "星型分析模式建立在关系表与外键之上" },
+    { "from": "star-schema", "to": "data-warehouse", "type": "part-of", "label": "数据仓库最主流的分析建模惯例" },
+    { "from": "fact-table", "to": "star-schema", "type": "part-of", "label": "事实表居于星型模式中央存原子事件" },
+    { "from": "dimension-table", "to": "star-schema", "type": "part-of", "label": "维度表环绕事实表存事件上下文属性" },
+    { "from": "snowflake-schema", "to": "star-schema", "type": "contrasts", "label": "将维度继续拆分更规范化但查询连接更多" },
+    { "from": "snowflake-schema", "to": "normalization", "type": "uses", "label": "雪花模式通过子维度表进一步规范化维度" },
+    { "from": "etl", "to": "star-schema", "type": "enables", "label": "ETL 将事务库数据整理成星型或雪花模型" },
+    { "from": "property-graph", "to": "graph-data-model", "type": "is-a", "label": "带标签与属性键值的主流图数据模型" },
+    { "from": "triple-store", "to": "graph-data-model", "type": "is-a", "label": "用主谓宾三元组表达图的主流模型" },
+    { "from": "property-graph", "to": "triple-store", "type": "contrasts", "label": "区分属性和边对比统一用三元组谓语表达" },
+    { "from": "cypher", "to": "property-graph", "type": "uses", "label": "面向属性图的声明式箭头模式匹配语言" },
+    { "from": "cypher", "to": "sparql", "type": "uses", "label": "Cypher 的图模式匹配语法借鉴自 SPARQL" },
+    { "from": "rdf", "to": "triple-store", "type": "implements", "label": "RDF 以 URI 命名空间规范化三元组编码" },
+    { "from": "sparql", "to": "rdf", "type": "uses", "label": "SPARQL 是专门查询 RDF 三元组的语言" },
+    { "from": "datalog", "to": "relational-model", "type": "uses", "label": "Datalog 基于关系事实行和递归规则做推导" },
+    { "from": "cypher", "to": "declarative-query-language", "type": "is-a", "label": "用路径模式而非算法步骤编写图查询" },
+    { "from": "sparql", "to": "declarative-query-language", "type": "is-a", "label": "声明式匹配 RDF 三元组和变长路径" },
+    { "from": "datalog", "to": "declarative-query-language", "type": "is-a", "label": "用逻辑规则声明推导目标由引擎求值" },
+    { "from": "graphql", "to": "cypher", "type": "contrasts", "label": "客户端接口限定查询能力且禁用图递归防 DoS" },
+    { "from": "graphql", "to": "rest", "type": "contrasts", "label": "客户端自定返回字段避免多轮调用固定 REST 接口" },
+    { "from": "event-sourcing", "to": "immutability", "type": "uses", "label": "以只追加不修改的不可变事件日志为权威源" },
+    { "from": "event-sourcing", "to": "cqrs", "type": "enables", "label": "事件日志驱动多个独立读优化视图成为可能" },
+    { "from": "cqrs", "to": "materialized-view", "type": "uses", "label": "通过消费事件流持续更新多个物化读视图" },
+    { "from": "event-sourcing", "to": "state-machine-replication", "type": "related", "label": "核心思想与靠有序日志重放状态机的复制同源" },
+    { "from": "dataframe", "to": "olap", "type": "related", "label": "面向数据探索、统计与机器学习的二维表格模型" },
+    { "from": "dataframe", "to": "declarative-query-language", "type": "contrasts", "label": "常用命令式链式步骤逐步整理而非单条声明式查询" }
+  ],
+  "comparisons": [
+    {
+      "title": "关系模型 vs 文档模型 vs 图数据模型",
+      "section": "sec_datamodels_graph",
+      "headers": ["对比维度", "关系模型", "文档模型", "图数据模型"],
+      "rows": [
+        ["最擅长的关系", "规范化表格、多对一与常规多对多", "自包含一对多/一对少树状数据", "密集交织的多对多网状关联"],
+        ["模式约束", "写时模式（严格表结构）", "读时模式（集合内可异构）", "高度灵活，任意顶点与边可随时增连"],
+        ["数据局部性", "默认分散多表（Spanner/Oracle 等除外）", "整份文档连续存储，整树读取快", "靠入/出边索引支持从任一顶点双向遍历"],
+        ["嵌套引用能力", "每行有独立主键，可直接引用", "难以用独立 ID 直接指向内部嵌套项", "一切实体皆可升级为顶点直接被引用"],
+        ["典型查询方式", "SQL（递归路径靠 WITH RECURSIVE，较繁琐）", "键值查找、JSONPath、聚合管道", "Cypher、SPARQL、Datalog 等图查询语言"]
+      ],
+      "note": "三者正在彼此吸收能力：主流关系库已支持 jsonb 和递归 CTE/GQL 推进，文档库也补上了连接与二级索引。"
+    },
+    {
+      "title": "读时模式 vs 写时模式",
+      "section": "sec_datamodels_schema_flexibility",
+      "headers": ["对比维度", "读时模式（Schema-on-Read）", "写时模式（Schema-on-Write）"],
+      "rows": [
+        ["结构检查时机", "读取并解释数据时由应用代码隐式假设", "写入数据库时由引擎按明确模式当场校验"],
+        ["编程语言类比", "动态（运行时）类型检查", "静态（编译时）类型检查"],
+        ["字段演进做法", "直接写新字段，读路径加代码兼容旧文档", "执行 ALTER TABLE + 全表 UPDATE 迁移（或加空列懒回填）"],
+        ["适用数据特征", "异构对象种类多，或格式受外部系统控制多变", "所有记录结构应当统一、需要明确契约与护栏"],
+        ["长期工程代价", "读代码长期背负多种历史老格式包袱", "大表重写行或改类型时在线迁移运维成本高"]
+      ]
+    },
+    {
+      "title": "五种查询与接口语言定位对比",
+      "section": "id63",
+      "headers": ["语言", "底层数据模型", "变长路径 / 递归", "核心设计定位", "代表系统"],
+      "rows": [
+        ["SQL", "关系表（及部分 JSON/图扩展）", "支持（WITH RECURSIVE，语法冗长）", "通用事务处理与大规模分析标准语言", "PostgreSQL, MySQL, Oracle"],
+        ["Cypher", "属性图", "原生支持（如 :WITHIN*0..，极简洁）", "面向属性图的直观箭头模式匹配", "Neo4j, Memgraph, KùzuDB, Apache AGE"],
+        ["SPARQL", "RDF 三元组存储", "原生支持（如 :within* 属性路径）", "用 URI 命名空间查询与合并语义网/三元组图", "Amazon Neptune, Apache Jena, Blazegraph"],
+        ["Datalog", "关系事实表 + 逻辑规则", "原生支持（规则直接调用自身递归）", "逐条搭建可复用规则推导复杂关系", "Datomic, LogicBlox, CozoDB, LIquid"],
+        ["GraphQL", "不限（关系/文档/图/API 均可）", "刻意禁止递归与任意搜索（防 DoS）", "前端按需申明返回 JSON 形状的客户端查询接口", "各类 API 网关与前后端中间层"]
+      ]
+    }
+  ],
+  "pitfalls": [
+    {
+      "myth": "文档数据库是“无模式”的，数据结构可以完全不用管、想怎么改就怎么改。",
+      "truth": "它只是“读时模式”，读取数据的应用代码依然隐含假定了字段名和类型。虽然写入时不校验、改格式免了停机迁移，但所有读取旧数据的代码从此都必须背上历史兼容分支。",
+      "section": "sec_datamodels_schema_flexibility"
+    },
+    {
+      "myth": "只要在项目里引入了 ORM 框架，开发人员就不再需要操心关系表设计和 SQL 连接了。",
+      "truth": "ORM 掩盖不了对象模型与关系模型的本质差异。不仅数据进分析仓库后数据工程师仍要直面表结构，应用里还极易在循环读关联字段时写出 N+1 次查询，把接口拖慢几个数量级。",
+      "section": "object-relational-mapping-orm"
+    },
+    {
+      "myth": "高并发服务在读取时绝对不能做连接，必须把展示数据全部反规范化冗余存好。",
+      "truth": "以 X（原 Twitter）首页时间线为例，物化时间线里只存帖子 ID 和作者 ID，根本不冗余正文、点赞数和头像。读时再按主键并行“补全 ID”其实是易伸缩的应用层连接，耗时与关注数无关。",
+      "section": "denormalization-in-the-social-networking-case-study"
+    },
+    {
+      "myth": "为了减少跨表寻道实现数据局部性，只能放弃关系数据库改用文档数据库。",
+      "truth": "Google Spanner 的交错表、Oracle 的多表索引集群表以及 Bigtable/HBase 的列族，都能把相关记录在物理上聚在一起。而且文档局部性只在经常读取整份小文档时有利，大文档频繁局部改写反而更慢。",
+      "section": "sec_datamodels_document_locality"
+    },
+    {
+      "myth": "GraphQL 名字里带“Graph”，所以它底层必须配图数据库，并支持任意深度的图遍历。",
+      "truth": "GraphQL 是面向前端按需裁剪 JSON 响应的接口语言，可以建在关系库、文档库、图库或 REST/gRPC 之上。为防不可信客户端发动 DoS 攻击，它反而是本章唯一刻意禁止递归查询的语言。",
+      "section": "id63"
+    },
+    {
+      "myth": "事件溯源的事件日志和数据仓库的事实表都是记录历史事件，两回事其实差不多。",
+      "truth": "事实表要求所有行字段统一且行间无序；事件溯源的日志里混存着字段各异的多种事件，而且顺序决定状态（先订后退与先退后订结果截然不同）。",
+      "section": "sec_datamodels_events"
+    }
+  ],
+  "quiz": [
+    {
+      "q": "某社交应用要设计帖子评论功能，一条名人热帖可能收到数万条评论，且用户会单独点赞或举报某一条评论。如果直接沿用文档模型把所有评论全部内嵌到帖子文档里，最先会撞上哪两个问题？",
+      "options": [
+        "文档库完全不支持给嵌套数组里的字段建立索引，也无法进行统计聚合",
+        "帖子变成超大文档每次更新要整份重写破坏局部性收益，且无法用独立主键直接引用单条评论",
+        "JSON 格式不允许数组内部再嵌套对象，所以多级评论根本无法编码",
+        "文档数据库采用写时模式，新增评论字段时必须锁全表做 ALTER TABLE"
+      ],
+      "answer": 1,
+      "explain": "热帖评论属于典型的大规模“一对多”而非“一对少”：把数万条评论塞进同一份文档会导致文档极大，每次新增或修改评论都要加载并重写整份文档，彻底失去局部性优势；同时文档内嵌项没有独立主键 ID，难以被点赞、举报等关系直接引用。A 错在许多文档库支持数组内部字段索引和聚合；C 错在 JSON 支持任意多层嵌套；D 错在文档库通常是读时模式而非写时模式。",
+      "section": "the-document-data-model-for-one-to-many-relationships"
+    },
+    {
+      "q": "使用 ORM 框架渲染一页 50 条商品评价时，接口耗时突然暴增。抓包发现后端向数据库发出了 51 条 SQL（先查 50 条评价，再按每条的 user_id 分别查用户表）。这是什么现象，手写 SQL 通常怎么避免？",
+      "options": [
+        "阻抗不匹配导致的死锁，改用读时模式即可避免",
+        "反规范化写放大，应该给 user_id 加上布隆过滤器",
+        "多对多关联表缺少二级索引，需要把评论改成文档模型",
+        "N+1 查询问题，可以在一条 SQL 里直接 JOIN 用户表或配置 ORM 预加载一次取回"
+      ],
+      "answer": 3,
+      "explain": "1 条查列表 + 循环 N 次逐条查关联作者表，就是典型的 N+1 查询问题（50 条评论对应 51 条查询）。手写 SQL 会直接用 JOIN 把评价与作者信息合并返回，或者在 ORM 里显式启用预加载。A/B/C 均未对症解释这 51 次串行查询的成因。",
+      "section": "object-relational-mapping-orm"
+    },
+    {
+      "q": "你在设计简历系统，一开始直接把公司名称和所在城市文本存进每份简历里。后来产品要求“城市要支持中英文切换，且搜索‘美国东海岸’时能命中住在华盛顿特区的用户”。最合理的改造方案是什么？",
+      "options": [
+        "抽离标准地区实体并让简历只存无意义的 region_id，展示或搜索时与地区表连接",
+        "把每种语言的地区名称和层级标签全部冗余抄进每一份用户简历文档",
+        "取消用户地区筛选功能，因为文本字符串根本无法在数据库里建立索引",
+        "保留纯文本字段，但在应用读取时用正则表达式把地名翻译成其他语言"
+      ],
+      "answer": 0,
+      "explain": "这正是规范化存储 ID 的经典理由：把城市名、多语言译名和所属大区（美国东海岸）统一存在标准地区表里，简历只存永不随名称变化的 region_id，既能消除“Washington”同名歧义，又能随时集中维护本地化和层级搜索。B 会带来高昂的多副本同步成本与一致性风险；C/D 要么放弃核心能力要么把本地化与地理层级硬编码进正则。",
+      "section": "sec_datamodels_normalization"
+    },
+    {
+      "q": "在大型社交网络的物化首页时间线架构里，每条时间线项通常只存 post_id 和 sender_id，而把帖子正文、最新点赞数和作者头像留到读取时再批量查询。为什么不把所有信息全冗余写进时间线缓存？",
+      "options": [
+        "因为点赞数、回复数和头像变化极快，全部冗余存储既立刻过时又暴增成本，而读时按 ID 并行补全很容易伸缩",
+        "因为物化时间线只能由数据仓库的批处理任务每天生成一次",
+        "因为关系数据库禁止在连接结果里同时返回文本和整数列",
+        "因为反规范化只适用于星型模式的维度表，不能用于 OLTP 场景"
+      ],
+      "answer": 0,
+      "explain": "X（原 Twitter）的实践表明，热点帖子的点赞和回复每秒都在变化，用户也会换头像和昵称，全部反规范化进海量关注者的时间线不仅存储爆炸，展示时也是过时数据。只物化 ID 列表、读时再做“补全 ID”（应用层并行连接），耗时与粉丝数和关注数无关，伸缩性反而更好。",
+      "section": "denormalization-in-the-social-networking-case-study"
+    },
+    {
+      "q": "零售企业搭建数据仓库分析每天各地门店、各类商品在节假日与平日的销量对比，最常见的做法是用一张超宽的 fact_sales 居中，直接外键关联 dim_product、dim_store、dim_date 等表。相比再把品牌和品类拆成子表的“雪花模式”，分析师通常更喜欢哪种，为什么？",
+      "options": [
+        "更喜欢星型模式，因为星型模式不允许存在多对一关系",
+        "更喜欢雪花模式，因为它禁止任何冗余，能消除 OLTP 场景里的脏写问题",
+        "更喜欢星型模式，因为不必穿过更多层子维度连接，写分析 SQL 更简单",
+        "更喜欢雪花模式，因为维度表只有拆成子表才能统计节假日销售"
+      ],
+      "answer": 2,
+      "explain": "雪花模式虽然通过继续拆分维度提高了一点规范化程度、省了些磁盘，但分析师写查询要多串接几层表，复杂度高；星型模式只用外键直连一级维度表（包括记录 is_holiday 的 dim_date），简单直观。分析系统极少原地修改历史，规范化收益有限。",
+      "section": "sec_datamodels_analytics"
+    },
+    {
+      "q": "某文档数据库集合里已经攒了上亿条旧用户文档（只有全名字段 `name`），现在团队决定把名字拆成 `first_name` 和 `last_name`。对比“读时模式”和关系数据库传统的“写时模式”做法，下面哪项判断最准确？",
+      "options": [
+        "读时模式写一条迁移语句瞬间就能改完所有旧文档，完全不会影响读代码",
+        "写时模式只加一个可空列时很快，但若跑全表 UPDATE 重写每一行在大表上会非常慢",
+        "读时模式只要把代码里的旧字段兼容逻辑删掉，旧文档会自动在磁盘上完成拆分",
+        "写时模式数据库支持同一张表里一半行有 `name` 列、另一半行完全没有该列"
+      ],
+      "answer": 1,
+      "explain": "在主流关系库（写时模式）里，给表加一个默认 NULL 的新列通常很快，但紧接着跑全表 UPDATE 拆分所有历史行要重写几乎全部数据页，在大表上极其耗时（所以实践中常折中为先加空列、读时兼容）。读时模式虽省去了全表停机迁移，但代价是应用读取代码必须长期保留对老格式的兼容判断。",
+      "section": "sec_datamodels_schema_flexibility"
+    },
+    {
+      "q": "一家全球化物流系统要存各级行政区划：美国是“城市→州→国家”，法国是“城市→省→大区→国家”，英国还有构成国层级，而且有的历史数据只精到省、有的精到街道，同时还要经常执行“查找某个洲境内所有经停站点”的任意跳数查询。哪种组合最契合？",
+      "options": [
+        "写死五张固定表（country/state/county/city/street）并用 5 路固定 JOIN 查询",
+        "用 GraphQL 直接向数据库发出无限深度递归查询以自适应层级",
+        "把各国行政区划和站点用纯 JSON 文档存起来，完全不建任何引用",
+        "用属性图或三元组存储建模位置层级，并用 Cypher（如 :WITHIN*0..）或 SPARQL 查询"
+      ],
+      "answer": 3,
+      "explain": "各国区划深度不一、数据粒度不齐，正是图模型发挥灵活性的地方；而从任一层级出发沿 WITHIN 向上爬升零步或多步直到大洲，用 Cypher 的 :WITHIN*0.. 或 SPARQL 的 :within* 几行就能表达，不用像固定 JOIN 那样被层级数卡死。B 错在 GraphQL 本身禁用递归查询。",
+      "section": "id57"
+    },
+    {
+      "q": "用关系表 `vertices` 和 `edges` 模拟属性图时，为什么通常既要在 `edges(tail_vertex)` 建索引，又要在 `edges(head_vertex)` 建索引？",
+      "options": [
+        "因为 SQL 语法要求每张表至少有两个索引才能执行 WITH RECURSIVE",
+        "为了保护图里不出现环路，防止递归查询陷入死循环",
+        "因为 PostgreSQL 的 jsonb 字段必须依赖外键双索引才能解析 JSON 属性",
+        "为了从任意顶点出发，无论沿出边正向遍历还是沿入边反向遍历都能高效找到相邻边"
+      ],
+      "answer": 3,
+      "explain": "图的优势之一是可以从任一节点双向高效遍历。比如查找“出生在美国、现居欧洲的人”，查询优化器往往先定位美国和欧洲两个顶点的 ID，再逆着 head_vertex 索引沿入边迅速反推出境内所有地区和匹配的人；如果没有 head_vertex 索引就只能全表扫描 edges。",
+      "section": "id56"
+    },
+    {
+      "q": "某团队的 Web 后端用关系数据库规范化存好了业务数据，为了快速迭代移动端界面，在网关层接入了 GraphQL。关于 GraphQL 的设计边界，下面哪项说法符合实情？",
+      "options": [
+        "它刻意禁止不受限的递归查询和未开放的任意搜索，以防外部客户端发来高成本查询造成 DoS",
+        "它要求后端必须把关系数据库全部迁移成 Neo4j 才能执行字段嵌套解析",
+        "它强制对返回 JSON 中的重复对象（如同一作者的头像）做归一化引用去重，绝不允许冗余",
+        "它的查询语句必须在客户端编译成 SQL 后直接发给数据库执行"
+      ],
+      "answer": 0,
+      "explain": "GraphQL 查询由不可信的外部客户端发送，如果像 Cypher 或 SQL 那样开放任意搜索与递归，恶意用户极易耗尽服务端资源，因此它在语言层面做了严格限制。另外，GraphQL 允许后端是任意数据库或内部 REST/gRPC 服务（B 错）；它经常刻意把发送者或被回复消息内嵌重复进 JSON 以换取前端渲染简单（C 错）；客户端只发 GraphQL 查询文本，由服务端 schema 解析（D 错）。",
+      "section": "id63"
+    },
+    {
+      "q": "一个票务系统采用事件溯源与 CQRS：用户在页面点击“预订 3 张票”，但当时场地只剩 1 张余票。按照事件溯源的原则，系统应当怎么处理？",
+      "options": [
+        "先把“预订 3 张票”写成事件追加进不可变日志，再让物化视图在消费时拒绝这条事件",
+        "先写入预订事件，发现超卖后再用 DELETE 语句把日志里那一行抹掉",
+        "在命令阶段就校验余票并拒绝该命令，决不把无效事实写进事件日志",
+        "跳过事件日志，直接对物化视图表执行 UPDATE 扣减余票为 -2"
+      ],
+      "answer": 2,
+      "explain": "事件溯源严格区分命令（command）和事件（event）：请求到达时是命令，必须先验证业务规则（余票是否足够），只有校验通过并成立的动作才会变成过去时事件写进日志。事件日志里绝不应存无效事件，消费日志构建物化视图的组件也不允许拒绝事件；日志本身是不可变只追加的，不能随便 DELETE。",
+      "section": "sec_datamodels_events"
+    },
+    {
+      "q": "你的系统采用事件溯源架构，其中一个物化视图需要把日志里外币计价的订单金额换算成人民币。如果在消费事件时直接调用外部实时汇率 API，日后因为修复物化视图 Bug 而重放全部历史事件，会引发什么问题？",
+      "options": [
+        "事件日志的顺序会被实时汇率 API 自动打乱",
+        "不同时间重算使用了不同日期的汇率，破坏确定性，导致重算出的视图金额与之前不一致",
+        "违反了 GDPR 对个人数据不可变存储的合规要求",
+        "重放速度会加快，因为外部 API 可以替数据库存储中间状态"
+      ],
+      "answer": 1,
+      "explain": "事件溯源可重放的核心前提是视图推导具备确定性：同样输入、同样代码和顺序必须算出完全相同的结果。依赖实时波动的外部数据会让重算结果飘忽不定，正确做法是把下单当刻的汇率直接记录在事件里，或查询按事件时间戳返回固定历史值的汇率源。",
+      "section": "sec_datamodels_events"
+    },
+    {
+      "q": "数据科学家拿到一张包含 `(user_id, movie_id, rating, genre)` 的关系表，想喂给机器学习推荐算法做训练。他在 pandas 里用数据框透视成稀疏矩阵后，该怎么处理只有少数几个固定取值的 `genre`（电影类型）列？",
+      "options": [
+        "保留原始中文字符串直接放进矩阵里参与线性代数矩阵乘法",
+        "把它转换成 RDF 三元组后用 SPARQL 自动计算推荐得分",
+        "使用独热编码（one-hot encoding）为每种类型建一列，命中的填 1、其余填 0",
+        "给每种电影类型分配随机电话号码并当作普通连续数值缩放"
+      ],
+      "answer": 2,
+      "explain": "数值矩阵只能存数字供线性代数计算，不能直接放字符串。对只有固定有限枚举值且可能多选的类别特征（如电影类型），标准做法是独热编码：每类占一列，属于该类填 1，否则填 0（天然支持一部电影同时既是喜剧又是动作片）。",
+      "section": "sec_datamodels_dataframes"
+    }
+  ],
+  "flashcards": [
+    {
+      "front": "什么是阻抗不匹配（对象关系不匹配）？",
+      "back": "面向对象语言里的嵌套对象树与关系数据库扁平的表、行、列结构对不上号，必须在中间编写繁琐转换层的摩擦。",
+      "section": "sec_datamodels_document"
+    },
+    {
+      "front": "ORM 中常见的 N+1 查询问题是怎么发生的？",
+      "back": "先用 1 条查询取回 N 条主记录，随后在遍历这 N 条记录时逐条发起查询去取关联子对象，共执行 N+1 次查询，远慢于一次 SQL JOIN。",
+      "section": "object-relational-mapping-orm"
+    },
+    {
+      "front": "“一对少（one-to-few）”和大规模“一对多”在模型选择上有什么区别？",
+      "back": "像简历里的几个职位属于一对少，适合直接嵌进 JSON 文档；若子项多到成千上万（如热帖评论），嵌进单文档过于笨重，更适合拆成关系表。",
+      "section": "the-document-data-model-for-one-to-many-relationships"
+    },
+    {
+      "front": "存 ID 还是直接存可读文本，规范化与反规范化的核心权衡是什么？",
+      "back": "规范化存 ID（信息只存一份），写快、省空间、不怕写岔，但读时需 JOIN；反规范化冗余副本，读快少连接，但写贵且需维护多副本一致。",
+      "section": "trade-offs-of-normalization"
+    },
+    {
+      "front": "X（Twitter）的物化首页时间线里为什么只存帖子 ID 和作者 ID，不存正文和点赞数？",
+      "back": "点赞数、回复数每秒都在跳，头像也会改。物化列表只保留变动慢的关注筛选结果，读时再按主键并行“补全 ID（hydrating IDs）”，耗时与粉丝数无关。",
+      "section": "denormalization-in-the-social-networking-case-study"
+    },
+    {
+      "front": "多对多关系如何在关系模型和文档模型中支持高效的双向查询？",
+      "back": "只在一处存规范化关联（关系库建关联表，文档库在一方数组存引用 ID），然后给关联两端的列或数组内嵌 ID 字段分别建二级索引，避免双向冗余写岔。",
+      "section": "sec_datamodels_many_to_many"
+    },
+    {
+      "front": "星型模式、雪花模式与一张大表（OBT）怎么区分？",
+      "back": "星型模式中心一张事实表直连周边维度表；雪花模式把维度继续拆成子维度表（更规范但连接更多）；OBT 则干脆把维度全反规范化进事实表里。",
+      "section": "sec_datamodels_analytics"
+    },
+    {
+      "front": "什么时候关系模型比文档模型更适合嵌套列表？",
+      "back": "需要用独立 ID 直接引用某个嵌套子项时，关系表每行自有主键更合适；而如果只是要存用户可拖拽重排的顺序列表，文档模型的 JSON 数组更直观。",
+      "section": "sec_datamodels_document_summary"
+    },
+    {
+      "front": "“无模式”文档库为什么更准确的叫法是“读时模式（schema-on-read）”？",
+      "back": "读数据的应用代码依然假定了某种字段和类型结构，只是不在写入时由数据库强制检查，改到读取时才按预期解释，类似动态类型检查。",
+      "section": "sec_datamodels_schema_flexibility"
+    },
+    {
+      "front": "数据局部性（存储局部性）什么时候会变成文档模型的负担？",
+      "back": "当文档体积很大，但应用每次只读其中很小一部分或高频做小幅更新时，引擎仍常需整份加载并重写整份文档，造成大量 I/O 浪费。",
+      "section": "sec_datamodels_document_locality"
+    },
+    {
+      "front": "关系模型和宽列模型能实现像文档那样的存储局部性吗？",
+      "back": "可以。例如 Google Spanner 的交错表（子行嵌进父行）、Oracle 的多表索引集群表，以及 Bigtable/HBase 的列族。",
+      "section": "sec_datamodels_document_locality"
+    },
+    {
+      "front": "声明式查询语言比起手写命令式算法最大的工程好处是什么？",
+      "back": "隐藏底层索引与连接算法的执行细节，使数据库引擎可以在不改一行查询代码的前提下升级优化器，并自动把查询拆到多核或多机并行执行。",
+      "section": "query-languages-for-documents"
+    },
+    {
+      "front": "图的邻接表和邻接矩阵分别适合什么场景？",
+      "back": "邻接表每个顶点保存相邻顶点 ID 列表，适合顺着边做图遍历；邻接矩阵是二维 0/1 数组，更适合线性代数和机器学习运算。",
+      "section": "sec_datamodels_graph"
+    },
+    {
+      "front": "用两张关系表表示属性图时，有什么关系图表示不了而必须拐弯的多元关系？",
+      "back": "图的边只能连两个顶点（二元关系）。遇到三元及以上关系时，关系连接表一行可以挂多个外键，属性图则要把连接抽象成中间顶点再连出多条边（或用超图）。",
+      "section": "id56"
+    },
+    {
+      "front": "为什么 Cypher 4 行的图查询写成 SQL 要膨胀到 31 行？",
+      "back": "关系查询每跳一条边就是一次表连接，而图遍历的路径跳数写查询时未知，SQL 必须用 WITH RECURSIVE 递归公用表表达式逐层联合并取交集。",
+      "section": "id58"
+    },
+    {
+      "front": "三元组存储中，同一套（主语，谓语，宾语）怎么同时表达属性和边？",
+      "back": "宾语如果是字符串或数字等原始值，谓语就是属性键；宾语如果指向另一个顶点，谓语就是从主语指向宾语的有向边标签。",
+      "section": "id59"
+    },
+    {
+      "front": "RDF 为什么经常给谓语起一个很长的 URI 命名空间？",
+      "back": "为了在合并来自互联网不同组织的数据时避免同名字段语义冲突（即使两个机构都定义了 within，完整 URI 也互不撞车）；前缀简写可减轻书写负担。",
+      "section": "the-rdf-data-model"
+    },
+    {
+      "front": "Datalog 和 Cypher/SPARQL 的查询编写思路有什么不同？",
+      "back": "Cypher/SPARQL 直接用一条 SELECT/MATCH 匹配完整模式；Datalog 通过 :- 规则从事实表一步步推导虚拟派生表，再靠规则自我调用实现递归。",
+      "section": "id62"
+    },
+    {
+      "front": "为什么 GraphQL 禁止递归查询，还经常故意返回冗余字段？",
+      "back": "查询来自不可信的外部客户端，禁递归防 DoS 攻击；在响应树里直接内嵌发送者姓名或被回复消息正文（哪怕重复），是为了让前端拿到一份 JSON 就能渲染，省去二次请求。",
+      "section": "id63"
+    },
+    {
+      "front": "事件溯源中的“命令（command）”和“事件（event）”有何区别？",
+      "back": "命令是用户发起的请求，必须先经校验才能决定接受或拒绝；事件是校验执行成功后已发生的历史事实，用过去时命名且不可变，消费日志的视图组件不得拒绝事件。",
+      "section": "sec_datamodels_events"
+    },
+    {
+      "front": "事件溯源的不可变日志遇到了 GDPR 要求删除个人数据时有什么棘手之处？",
+      "back": "如果事件按单用户隔离日志尚可整条删掉；若一条不可变事件涉及多用户则无法直接删改，只能把个人数据外置或单独加密后删密钥，但这会让按需重算视图变复杂。",
+      "section": "sec_datamodels_events"
+    },
+    {
+      "front": "数据框和稀疏矩阵怎样处理电影类型这类非数值枚举列？",
+      "back": "使用独热编码（one-hot encoding）：为每个固定取值建一列，样本命中填 1、不命中填 0，既能参与矩阵线性代数运算，又天然兼容多标签。",
+      "section": "sec_datamodels_dataframes"
+    }
+  ],
+  "systems": [
+    { "name": "PostgreSQL / MySQL", "role": "主流关系数据库，同时已加入 jsonb/JSON 列、内部路径索引与 WITH RECURSIVE 递归查询支持" },
+    { "name": "MongoDB / Couchbase / RethinkDB", "role": "代表性文档数据库，推广了 JSON/BSON 文档模型，并逐步补齐了聚合连接与二级索引" },
+    { "name": "ActiveRecord / Hibernate", "role": "常见 ORM 框架，减少对象与关系表转换的样板代码，但容易产生 N+1 查询陷阱" },
+    { "name": "Google Spanner / Oracle", "role": "支持交错表或索引集群表的关系数据库，能把父子表记录物理聚在一起获得数据局部性" },
+    { "name": "Bigtable / HBase / Accumulo", "role": "宽列数据模型代表，用列族将常一起访问的列打包实现存储局部性" },
+    { "name": "Neo4j / Memgraph / KùzuDB / Apache AGE", "role": "属性图数据库与扩展，采用 openCypher 查询语言，其中 Apache AGE 构建在 PostgreSQL 之上" },
+    { "name": "Amazon Neptune", "role": "托管图数据库，同时支持属性图（Cypher/Gremlin）和 RDF 三元组（SPARQL）" },
+    { "name": "AllegroGraph / Blazegraph / OpenLink Virtuoso / Apache Jena", "role": "三元组存储与 RDF/SPARQL 工具生态，用于语义网、链接数据和知识图谱" },
+    { "name": "Datomic / LogicBlox / CozoDB / LIquid", "role": "采用 Datalog 作为递归关系查询语言的专用图与事务数据库" },
+    { "name": "EventStoreDB / MartenDB / Axon Framework", "role": "面向事件溯源和 CQRS 架构的专用事件存储与框架（搭配 Kafka 可由流处理同步读模型）" },
+    { "name": "pandas / R / Apache Spark / Dask / ArcticDB", "role": "提供数据框抽象的分析与机器学习工具栈，用于命令式整理数据并转换为数值矩阵" },
+    { "name": "TileDB", "role": "面向地理空间栅格、医学影像和天文观测数据的多维数组数据库" },
+    { "name": "GenBank / TigerBeetle", "role": "书末提及的两类专用数据模型系统：分别专攻基因组 DNA 序列相似性搜索与复式记账账本" }
+  ],
+  "demoIdeas": [
+    {
+      "title": "同一查询的三重模型对比：Cypher 4 行 vs SQL 31 行",
+      "section": "id58",
+      "description": "展示图 3-6 的多国地理与人物图，让读者点击“执行查询（找美国移居欧洲者）”，同步动画演示：Cypher 怎样从 US/Europe 顶点沿 WITHIN 入边双向收拢，而 SQL WITH RECURSIVE 如何经过多轮 UNION 迭代拼接出等价 ID 集合并做最后 JOIN。"
+    },
+    {
+      "title": "事件溯源 + CQRS 会议订票与视图重算沙盒",
+      "section": "sec_datamodels_events",
+      "description": "左侧让用户点击发出“批量预订 3 座”“取消预订”“切换实时汇率”等命令，校验通过后追加不可变事件；右侧实时派生“客户 JSON 确认单”与“容量监控图”，并提供“故意植入视图 Bug 并清空重放修复”以及“未固化历史汇率导致重算漂移”两个切换按钮。"
+    },
+    {
+      "title": "Datalog 递归规则推导步进器",
+      "section": "id62",
+      "description": "对照图 3-7 的三张表状态，允许用户点击“单步应用规则 1 / 规则 2”，高亮被匹配的基础事实与新推导并入虚拟表 within_recursive 的高亮行，直观理解无显式循环下递归逻辑规则如何收敛。"
+    }
+  ]
+}

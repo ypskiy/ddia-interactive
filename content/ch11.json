@@ -1,0 +1,858 @@
+{
+  "id": "ch11",
+  "num": 11,
+  "part": "III",
+  "title": "批处理",
+  "titleEn": "Batch Processing",
+  "tagline": "以不可变输入与高吞吐分布式算子，大规模离线生成衍生数据",
+  "coreQuestions": [
+    "为什么批处理把输入视为不可变且避免外部副作用，这给开发与容错带来什么好处？",
+    "从单机 Unix 管道到多机集群，分布式文件系统、对象存储与编排器分别接管了哪些操作系统职责？",
+    "为什么 Spark、Flink 等数据流引擎能取代 MapReduce，混洗与排序合并连接又如何支撑 PB 级计算？",
+    "批处理算出的衍生数据怎样安全交付给线上生产库，而不至于打垮服务或泄露未完成结果？"
+  ],
+  "summary": "本章讲海量有界数据的离线批处理。批作业只读不可变输入、从头生成无副作用衍生数据，能容忍人为失误。从单机 Unix 管道出发，核心原语是排序与聚合：工作集超内存时靠顺序 I/O 的外排归并胜出。放大到集群后，存储从分布式文件系统转向存算分离的对象存储，编排分出单作业调度与跨作业 DAG 调度，并靠任务重跑与竞价抢占降本。计算层从 MapReduce 演进到 Spark/Flink 数据流引擎，靠混洗支持排序合并连接，上层提供 SQL 与数据框接口，服务 ETL、湖仓、ML 与线上交付。",
+  "takeaways": [
+    "批处理以不可变的有界数据为输入，每次从头产出衍生数据，核心优化目标是高吞吐而非低延迟。",
+    "没有外部副作用让批处理具备容忍人为失误的能力：代码出错后回滚重跑即可恢复，开发迭代更放心。",
+    "工作集能装进内存时散列表聚合最快；超出内存后，依赖顺序磁盘访问的外排归并才是扩展关键。",
+    "分布式批处理框架本质上是分布式操作系统：存储层管大块与副本/纠删码，编排层管资源分配、DAG 依赖与单任务容错。",
+    "对象存储用 get/put 取代了目录与原子重命名，推动了存储与计算分离，让计算和容量可以独立伸缩。",
+    "数据流引擎（Spark、Flink）把多步管道合并为单个作业，靠按需排序、算子融合、内存暂存与流水线执行大幅超越 MapReduce。",
+    "混洗不是随机打乱，而是按分区与键完成的分布式排序，它是支撑大规模排序合并连接和分组聚合的基础。",
+    "向线上生产系统交付批处理衍生数据时，应通过带完成信号的消息流或作业内批量构建数据文件，避免在任务里直接逐条写库。"
+  ],
+  "sections": [
+    {
+      "id": "sec_batch_unix",
+      "gist": "用真实 nginx 访问日志说明批处理场景，引出日志分析这一大数据处理经典起点。",
+      "points": [
+        "在线系统追求低响应时间，批处理面对海量数据追求高吞吐量，通常离线周期运行。",
+        "批处理读取不可变输入、从头产出无副作用输出，支持时间旅行、输入复用与容忍人为失误。",
+        "Web 访问日志解析是广告管道、支付清算与早期 MapReduce 普及的核心真实场景。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_batch_log_analysis",
+      "gist": "用 awk、sort、uniq 和 head 串成管道，几秒即可扫完日志。",
+      "points": [
+        "awk 切分字段提取 URL，sort 字典序排齐相同键，uniq -c 统计相邻重复行，再数值倒序取前 5。",
+        "Unix 工具组合修改需求极快，只需调整 awk 表达式即可过滤后缀或切换统计维度。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_batch_custom_program",
+      "gist": "Python 散列表代码好懂，但大文件下的执行路径与排序管道完全不同。",
+      "points": [
+        "Python 脚本用 defaultdict(int) 在内存中按行累加各 URL 计数，再对汇总结果排序。",
+        "两种方案在中小文件上可读性相近，但数据规模增大时内存与磁盘行为差异很大。"
+      ],
+      "importance": 1
+    },
+    {
+      "id": "id275",
+      "gist": "工作集小于内存时散列表最快；超出内存后依靠顺序 I/O 的归并排序更易扩展。",
+      "points": [
+        "作业工作集只取决于不同 URL 数量，中小网站通常约 1 GB 内存就能装下。",
+        "工作集大于可用内存时，外排先把内存排序块写成有序段再归并，充分利用顺序磁盘访问。",
+        "GNU Coreutils sort 会自动溢写磁盘并用多核并行排序，但 Unix 工具仍受限于单机硬件上限。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_batch_distributed",
+      "gist": "分布式批处理框架对应单机操作系统的三件套：文件系统、调度器与进程间数据通道。",
+      "points": [
+        "单机需要文件系统接口、CPU 调度器和标准输入输出管道，分布式框架只是把它们搬到多机集群。",
+        "理解分布式批处理最直接的视角，就是把它当作面向大数据的分布式操作系统。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_batch_dfs",
+      "gist": "DFS 用超大块、数据节点与元数据服务管文件，靠多副本或纠删码容错。",
+      "points": [
+        "HDFS 默认 128 MB 块（JuiceFS 为 4 MB），远大于 ext4 的 4,096 字节，大幅降低 PB 级元数据量与寻道占比。",
+        "数据节点（如 DataNode）借助本机页缓存服务读写；元数据服务（NameNode 或基于 FoundationDB 的 3FS）跟踪块位置与权限。",
+        "DFS 遵循无共享架构而非 NAS/SAN 共享磁盘，可通过块复制或 Reed–Solomon 纠删码实现冗余容错。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "id277",
+      "gist": "对象存储以不可变键值与 get/put 替代目录树，推动了存储与计算分离。",
+      "points": [
+        "对象一旦写入即不可变，更新通常需整份覆盖；没有真目录和原子重命名，前缀 list 等价于递归列举。",
+        "传统键值存储面向 KB 级低延迟读写，对象存储面向 MB 到 GB 级大对象，但 S3 Express One Zone 正缩小差距。",
+        "与 HDFS 把计算调往数据节点不同，对象存储解耦存储与计算，让 CPU/内存与存储容量可独立伸缩。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "id278",
+      "gist": "编排器通过任务执行器、资源管理器与调度器在集群上拉起并隔离任务。",
+      "points": [
+        "节点上的执行器（kubelet/NodeManager）运行进程、发心跳，并用 Linux cgroups 做安全与性能隔离。",
+        "资源管理器维护集群全局视图，常把状态放进 ZooKeeper 或 etcd 等协调服务防瓶颈。",
+        "调度器根据作业规格（任务数、CPU/GPU/内存、镜像）匹配节点，还可由 ApplicationMaster 或 operator 辅助特定策略。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "id279",
+      "gist": "多作业资源分配在公平与效率间权衡，最优调度是 NP-hard 难题。",
+      "points": [
+        "成组调度要求凑齐全部核再启动，易造成节点闲置甚至预留死锁；干等不预留则可能引发饥饿。",
+        "抢占可终止低优先级或占坑任务腾出资源，但被杀任务须重算，降低了整体集群效率。",
+        "生产调度器采用 FIFO、主导资源公平（DRF）、优先级队列、配额调度和装箱算法等启发式规则。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_batch_workflows",
+      "gist": "工作流编排器管理多作业 DAG 依赖，借存储落盘解耦各阶段节奏。",
+      "points": [
+        "不同于第 5 章对外发 RPC 的持久化执行引擎，批处理工作流串联的是文件或表级离线作业。",
+        "单作业内部（Unix 管道、Spark、Flink）靠背压直传数据；跨作业则写进 DFS 或对象存储来解耦执行时间。",
+        "YARN 和 Spark 调度器只管单个作业，包含 50~100 项作业的跨系统管道需要 Airflow、Dagster、Prefect 编排。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "id281",
+      "gist": "批处理以单任务重试容错并适配竞价实例，引擎差异在中间状态恢复。",
+      "points": [
+        "高优先级任务到来时调度器会主动抢占低优先级任务（如 EC2 Spot），抢占发生频率甚至高于硬件故障。",
+        "失败任务只需丢弃残缺输出并在他处重跑该任务，无需重启整个作业。",
+        "MapReduce 把中间结果写死进 DFS 抗抢占但 I/O 重；Spark 放内存/本地盘靠计算过程重算；Flink 靠定期检查点恢复。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "id431",
+      "gist": "计算模型从 MapReduce 进化到数据流引擎，接口上移至 SQL 与数据框。",
+      "points": [
+        "现代引擎保留了底层记录回调能力，同时普及了高层数据流、声明式 SQL 和数据框 API。",
+        "数据流引擎虽已取代 MapReduce 成为主流，但 MapReduce 奠定的抽象仍贯穿现代批处理。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_batch_mapreduce",
+      "gist": "MapReduce 靠无状态 map、隐式排序和 reduce 聚合算大文件。",
+      "points": [
+        "作业分四步：切分 Parquet/Avro 等输入、mapper 提取键值对、框架按键隐式排序、reducer 合并同键的值。",
+        "源头是函数式编程的 map 与 fold 原语，支持任意组合与天然并行，多步排序需串联多个作业。",
+        "原始 API 手写连接极其繁琐，且作业间强制落盘 DFS 导致无法流水线执行、速度较慢。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_batch_dataflow",
+      "gist": "数据流引擎将整张工作流作为单个作业调度，靠内存暂存与流水线提速。",
+      "points": [
+        "内置 join、grouping、filter 等高层算子，不再限制每步必须严格交替扮演 map 和 reduce。",
+        "只在必要处排序，可融合不改分片的连续算子，并依全局依赖把消费任务放在数据所在节点走共享内存。",
+        "中间状态留内存或本地盘而非多副本 DFS，支持下游边接收边执行，且复用工作进程避免频繁启停 JVM。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_shuffle",
+      "gist": "混洗是分布式分片排序算法，通过键哈希分区与归并汇集相同键的记录。",
+      "points": [
+        "shuffle 并不随机打乱数据，而是产出严格按键有序的分区。",
+        "Map 端对键哈希路由到对应 reducer 分区并写成本地有序段，Reduce 端拉取全部所属文件多路归并后交给 reducer。",
+        "BigQuery 等现代引擎把混洗保留在内存或交给外置排序服务，兼顾传输速度与容错复制。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_batch_join",
+      "gist": "混洗配合二次排序实现排序合并连接，reducer 零网络查询即可流式匹配。",
+      "points": [
+        "把事实表（点击日志）与维度表（用户资料）的 mapper 都用连接键 user_id 输出，混洗会把两侧记录聚到同一 reducer。",
+        "二次排序保证用户资料记录排在最前、点击事件按时间随后，reducer 只需在局部变量缓存一条用户信息即可流式输出。",
+        "下游再按 URL 重新混洗一次，就能在单个分组归并阶段里完成年龄分布等聚合计数。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_batch_query_lanauges",
+      "gist": "SQL 与基于代价优化器降低了批处理门槛，并与云数据仓库逐渐合流。",
+      "points": [
+        "Hive、Trino、Spark、Flink 的基于代价优化器（CBO）会自动选择连接算法并重排连接顺序以缩减中间状态。",
+        "特定场景仍用专门语言，如 Pig/Morel、JSON 查询（jq/JsonPath）及图查询语言 Gremlin。",
+        "Spark/Flink 与 BigQuery/Snowflake 功能日渐趋同，但迭代图、多模态 AI、逐行计算及超大作业成本仍各有边界。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "id287",
+      "gist": "分布式数据框沿用链式表操作，但无本地行索引且多采用惰性计划优化。",
+      "points": [
+        "本地 pandas 立即执行且依赖行索引和顺序，分布式数据框（Spark、Flink、Daft）通常没有全局顺序和索引。",
+        "Spark 会把数据框调用先编译成逻辑计划做优化再执行；Daft 借助 Apache Arrow 实现客户端/服务端混合计算。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_batch_output",
+      "gist": "凡是数据量巨大且能接受一定延迟的场景，都是批处理的用武之地。",
+      "points": [
+        "典型业务包括账务与库存核对、制造业需求预测、推荐系统模型训练。",
+        "美国 ACH 银行清算网络等金融基础设施同样深度依赖批处理作业。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_batch_etl_usage",
+      "gist": "批处理天然契合高并行 ETL/ELT，成熟编排器简化了故障重试与安全重跑。",
+      "points": [
+        "Airflow 等工具内置常见库与引擎连接器，支持自动重试、明确报错定位及检查文件后安全重跑。",
+        "数据网格、数据契约等实践推动业务团队自管管道，ETL 与分析也常共用 SparkSQL、Trino 或 DuckDB。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_batch_olap",
+      "gist": "开放表格式与目录服务使批存储变成数据湖仓，承载预聚合与即席查询。",
+      "points": [
+        "Apache Iceberg 与 Unity Catalog 为底层文件补齐表映射和元数据，形成数据湖仓架构。",
+        "批作业既可周期性产出 OLAP 多维数据集推给 Druid/Pinot，也能承接 Tableau、Superset 等工具的即席查询。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "id290",
+      "gist": "批处理支撑特征工程、训练与推理，也服务 BSP 图计算与 LLM 语料预处理。",
+      "points": [
+        "Spark MLlib、FlinkML 服务常规建模；Giraph、GraphX、Gelly 用批量同步并行（Pregel）迭代跑图算法。",
+        "LLM 领域用批处理做 HTML 文本清洗、去重、分词与向量嵌入，Kubeflow、Flyte、Ray 集成 PyTorch 等框架跑训练与微调。",
+        "数据科学家常在 Jupyter 或 Hex 笔记本中以数据框或 SQL 交互式调动批处理引擎。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_batch_serving_derived",
+      "gist": "应借带完成信号的消息流或批量加载文件交付衍生数据，切忌直接写生产库。",
+      "points": [
+        "任务内直接写生产库既极慢、易打垮线上数据库，又会在失败重试时暴露半成品与重复写，破坏全有或全无语义。",
+        "经 Kafka 投递可做速率缓冲、多下游扇出和 DMZ 安全隔离，但需用完成通知配合读已提交式可见性控制。",
+        "直接构建数据库文件批量加载（如 TiDB Lightning、RocksDB SST 导入、Venice 混合存储）支持快速原子版本切换。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "id292",
+      "gist": "批处理靠不可变输入与三层架构处理有界数据，为下一章无界流处理铺路。",
+      "points": [
+        "分布式批处理由存储层（DFS/对象存储）、编排层（资源调度与 DAG 工作流）和计算层（数据流引擎与混洗）组成。",
+        "SQL、数据框与各类高吞吐生态支撑起 ETL、湖仓分析、机器学习和衍生数据输出。",
+        "下一章拿掉输入有界假设后，系统将进入永不终止的流处理范式。"
+      ],
+      "importance": 2
+    }
+  ],
+  "concepts": [
+    {
+      "id": "batch-processing",
+      "name": "批处理",
+      "en": "Batch Processing",
+      "aliases": ["离线系统", "offline system"],
+      "def": "面向有界、不可变输入数据集的大规模离线计算模式，核心优化指标是吞吐量而非单次请求延迟。",
+      "detail": "批处理作业读取只读输入文件并从头生成全新输出，不直接修改原有记录。作业常运行数分钟至数天，或按周期定时执行，广泛应用于数据集成、分析、机器学习训练和衍生数据构建。",
+      "section": "sec_batch_unix",
+      "importance": 3,
+      "systems": ["Apache Spark", "Apache Flink", "Hadoop MapReduce"]
+    },
+    {
+      "id": "immutability",
+      "name": "不变性",
+      "en": "Immutability",
+      "aliases": ["不可变数据"],
+      "def": "数据一旦写入就不再就地修改；需要变更或重算时生成新文件或完整覆盖对象。",
+      "detail": "批处理作业和对象存储都以不变性为基石。因为输入文件只读不改，同一份数据可安全喂给多个互不干扰的作业；对象存储更新也必须通过 put 完整重写对象而非局部修改。",
+      "section": "id277",
+      "importance": 3,
+      "systems": ["Amazon S3", "HDFS", "Apache Iceberg"]
+    },
+    {
+      "id": "derived-data",
+      "name": "衍生数据",
+      "en": "Derived Data",
+      "aliases": ["预计算数据"],
+      "def": "通过对原始输入数据集执行转换、聚合或建模后产出的结果数据，丢失或损坏后可重跑再造。",
+      "detail": "批处理作业产出的报表、搜索索引、推荐列表和模型特征都是衍生数据。为了安全交付给线上服务，通常经由 Kafka 等流缓冲或批量加载 SST/数据文件的方式导入生产存储。",
+      "section": "sec_batch_serving_derived",
+      "importance": 3,
+      "systems": ["Venice", "Elasticsearch", "Apache Pinot", "Apache Druid"]
+    },
+    {
+      "id": "human-fault-tolerance",
+      "name": "容忍人为失误",
+      "en": "Human Fault Tolerance",
+      "aliases": [],
+      "def": "当代码出现缺陷破坏了输出数据时，仅靠回滚代码并重跑作业即可恢复正确结果的能力。",
+      "detail": "批处理不修改只读输入且避免外部副作用，配合把旧结果保留在独立目录或使用对象存储/表格式的时间旅行功能，开发团队能以低成本回退错误，从而更大胆地快速迭代。",
+      "section": "sec_batch_etl_usage",
+      "importance": 2,
+      "systems": ["Amazon S3", "Apache Iceberg"]
+    },
+    {
+      "id": "working-set",
+      "name": "工作集",
+      "en": "Working Set",
+      "aliases": [],
+      "def": "作业在执行过程中需要随机访问的内存总量，决定内存哈希聚合能否装下全部状态。",
+      "detail": "以日志统计 URL 次数为例，工作集大小只取决于不同 URL 的数量而非日志总行数。工作集能放进可用内存时哈希表最快；一旦超出内存，依靠顺序盘 I/O 的外排归并更具扩展性。",
+      "section": "id275",
+      "importance": 2,
+      "systems": ["GNU sort"]
+    },
+    {
+      "id": "distributed-filesystem",
+      "name": "分布式文件系统",
+      "en": "Distributed Filesystem",
+      "aliases": ["DFS"],
+      "def": "遵循无共享架构、把文件拆成大块分散存储在多台商用机器上的文件系统，提供统一命名空间与高吞吐访问。",
+      "detail": "DFS 由本地数据节点守护进程、页缓存、元数据服务和可插拔协议层组成，块尺寸通常为 4 MB 至 128 MB 以减少元数据开销。通过多副本复制或纠删码容忍商用磁盘和节点故障。",
+      "section": "sec_batch_dfs",
+      "importance": 3,
+      "systems": ["HDFS", "GlusterFS", "CephFS", "JuiceFS", "3FS"]
+    },
+    {
+      "id": "erasure-coding",
+      "name": "纠删码",
+      "en": "Erasure Coding",
+      "aliases": ["Reed-Solomon 码"],
+      "def": "将数据切分并附加冗余校验编码，在部分块丢失时通过计算恢复数据，存储开销低于完整多副本。",
+      "detail": "分布式文件系统常用 Reed–Solomon 等纠删码在商用硬件集群上容忍磁盘和节点故障。它在原理上类似跨普通数据中心网络实现的 RAID，适合节省 PB 级冷数据或大文件存储成本。",
+      "section": "sec_batch_dfs",
+      "importance": 2,
+      "systems": ["HDFS", "Amazon S3", "Quantcast File System"]
+    },
+    {
+      "id": "object-storage",
+      "name": "对象存储",
+      "en": "Object Storage",
+      "aliases": [],
+      "def": "以存储桶和扁平键组织不可变大对象、通过 get/put 接口访问的云端存储服务。",
+      "detail": "对象存储没有真正的目录层级，不支持文件句柄和原子重命名（重命名需复制后删除）。它面向数 MB 至数 GB 大对象优化，也逐渐支持 S3 Express One Zone 等低延迟访问。",
+      "section": "id277",
+      "importance": 3,
+      "systems": ["Amazon S3", "Google Cloud Storage", "Azure Blob Storage", "MinIO", "Cloudflare R2"]
+    },
+    {
+      "id": "separation-of-storage-and-compute",
+      "name": "存储与计算分离",
+      "en": "Separation of Storage and Compute",
+      "aliases": ["存算分离"],
+      "def": "将持久化存储集群与执行计算的节点解耦，计算任务通过高速网络按需读写远端对象存储。",
+      "detail": "与 HDFS 把计算尽量安排在存有副本的节点不同，对象存储促成了存算分离。虽然消耗更多集群内网络带宽，但现代数据中心网络速度足够快，换来了计算和存储各自独立弹性伸缩的巨大优势。",
+      "section": "id277",
+      "importance": 3,
+      "systems": ["Amazon S3", "Snowflake", "Google BigQuery"]
+    },
+    {
+      "id": "data-locality",
+      "name": "数据局部性",
+      "en": "Data Locality",
+      "aliases": [],
+      "def": "尽量把计算任务调度到存有其输入数据的同一台机器或本地内存上执行，从而减少跨网络传输。",
+      "detail": "在 HDFS 中，调度器会把任务放在拥有输入块副本的节点读本地磁盘；在 Spark 和 Flink 等数据流引擎中，调度器还利用全局依赖图把生产者和消费者放进同一节点，通过共享内存缓冲区交换数据。",
+      "section": "sec_batch_dataflow",
+      "importance": 2,
+      "systems": ["HDFS", "Hadoop YARN", "Apache Spark", "Apache Flink"]
+    },
+    {
+      "id": "resource-scheduler",
+      "name": "资源调度器",
+      "en": "Resource Scheduler",
+      "aliases": ["集群调度器"],
+      "def": "在分布式集群中接收作业资源请求、在公平与效率之间做权衡并分配节点运行任务的子系统。",
+      "detail": "资源调度器依托资源管理器掌握全局 CPU/GPU/内存库存，下发给节点执行器（借助 cgroups 隔离）执行。因最优多作业分配属 NP-hard 问题，实际采用 FIFO、DRF、优先级队列和装箱等启发式算法。",
+      "section": "id279",
+      "importance": 2,
+      "systems": ["Kubernetes", "Hadoop YARN"]
+    },
+    {
+      "id": "gang-scheduling",
+      "name": "成组调度",
+      "en": "Gang Scheduling",
+      "aliases": [],
+      "def": "要求一项作业所需的全部计算资源同时可用时才统一启动其所有任务的调度策略。",
+      "detail": "成组调度避免了部分任务干等其余任务启动的僵局，但容易让已空出的节点持续闲置拉低利用率；若多个作业同时预留部分核而彼此凑不齐需求，还可能导致集群死锁。",
+      "section": "id279",
+      "importance": 1,
+      "systems": ["Kubernetes", "Hadoop YARN"]
+    },
+    {
+      "id": "preemption",
+      "name": "抢占",
+      "en": "Preemption",
+      "aliases": [],
+      "def": "调度器主动终止正在运行的低优先级任务，以回收 CPU 和内存资源让给更高优先级作业。",
+      "detail": "抢占配合竞价实例和可抢占实例（EC2 Spot、Azure Spot VM、GCP Preemptible）能显著提高集群空闲资源利用率。被抢占任务的中间产出丢弃后需重跑，集群中抢占发生往往比硬件故障还频繁。",
+      "section": "id281",
+      "importance": 2,
+      "systems": ["AWS EC2 Spot", "Google Borg", "Kubernetes"]
+    },
+    {
+      "id": "workflow-scheduling",
+      "name": "工作流调度",
+      "en": "Workflow Scheduling",
+      "aliases": ["DAG 调度"],
+      "def": "管理由多个批处理作业构成的依赖图（DAG），确保上游全部成功后按序或按周期触发下游作业。",
+      "detail": "集群资源调度器只负责单次作业内部任务；跨团队、跨系统串联 50~100 项作业的数据管道，需借助 Airflow、Dagster、Prefect 等编排器追踪依赖、重试暂时性故障并从存储落盘处解耦上下游。",
+      "section": "sec_batch_workflows",
+      "importance": 2,
+      "systems": ["Apache Airflow", "Dagster", "Prefect"]
+    },
+    {
+      "id": "backpressure",
+      "name": "背压",
+      "en": "Backpressure",
+      "aliases": ["流量控制"],
+      "def": "当下游消费速度跟不上上游生产速度且缓冲区已满时，阻塞或减速上游以防内存溢出的反压机制。",
+      "detail": "Unix 管道在命令间用小内存缓冲区天然实现了背压；Spark 和 Flink 在单作业内部直接经内存或网络传递数据时也采用类似机制，而在跨作业工作流中则通常改用文件系统落盘解耦。",
+      "section": "sec_batch_workflows",
+      "importance": 2,
+      "systems": ["Unix 管道", "Apache Spark", "Apache Flink"]
+    },
+    {
+      "id": "checkpointing",
+      "name": "检查点",
+      "en": "Checkpointing",
+      "aliases": [],
+      "def": "周期性把运行中计算任务的状态拍摄持久化快照，在任务失败或被抢占后从最近快照恢复。",
+      "detail": "相比 MapReduce 强制把全部中间输出写盘 DFS、Spark 依赖计算过程重算受损分区，Flink 通过定期建立状态检查点，兼顾了低 I/O 开销与长作业故障快速恢复。",
+      "section": "id281",
+      "importance": 2,
+      "systems": ["Apache Flink"]
+    },
+    {
+      "id": "mapreduce",
+      "name": "MapReduce",
+      "en": "MapReduce",
+      "aliases": [],
+      "def": "Google 2004 年发表的批处理模型，通过 mapper 提取键值、隐式按键排序与 reducer 聚合算大数据。",
+      "detail": "MapReduce 让普通商用硬件首次突破超大规模计算门槛，但手写多步连接繁琐、且每次作业间必须把中间数据完整写入 DFS 无法流水线执行，如今已被数据流引擎和云数据仓库取代。",
+      "section": "sec_batch_mapreduce",
+      "importance": 3,
+      "systems": ["Hadoop MapReduce", "Google MapReduce"]
+    },
+    {
+      "id": "dataflow-engine",
+      "name": "数据流引擎",
+      "en": "Dataflow Engine",
+      "aliases": [],
+      "def": "把多阶段处理逻辑建模为有向数据流图、作为单个作业调度并支持算子融合与流水线执行的现代批处理引擎。",
+      "detail": "以 Spark 和 Flink 为代表，脱胎于 Dryad 与 Nephele。它们只在必要时排序，把中间数据尽量留在内存或本地盘，复用工作进程，并利用全局依赖视图优化局部性，速度远超 MapReduce。",
+      "section": "sec_batch_dataflow",
+      "importance": 3,
+      "systems": ["Apache Spark", "Apache Flink", "Dryad", "Nephele"]
+    },
+    {
+      "id": "shuffle",
+      "name": "混洗（shuffle）",
+      "en": "Shuffle",
+      "aliases": ["洗牌"],
+      "def": "输入与输出均经过分片的分布式排序算法，通过键哈希路由与归并把相同键的记录汇集并排好序。",
+      "detail": "尽管英文名为 shuffle，但它绝不随机打乱顺序，而是确定性地按分区和键排序。Map 端对输出按目标分区写有序段，Reduce 端跨机拉取各自所属文件多路归并，它是支撑连接和分组聚合的核心原语。",
+      "section": "sec_shuffle",
+      "importance": 3,
+      "systems": ["Hadoop MapReduce", "Apache Spark", "Apache Flink", "Google BigQuery", "Daft"]
+    },
+    {
+      "id": "sort-merge-join",
+      "name": "排序合并连接",
+      "en": "Sort-Merge Join",
+      "aliases": [],
+      "def": "把待连接的两张大表都按连接键混洗排序后，在 reducer 端以流式单遍扫描完成匹配的分布式连接算法。",
+      "detail": "两边 mapper 都以连接键（如 user_id）输出记录，混洗保证同键记录汇聚到同一 reducer。配合二次排序，reducer 只需在内存中保存极少状态即可输出连接结果，全程零网络查询。",
+      "section": "sec_batch_join",
+      "importance": 3,
+      "systems": ["Hadoop MapReduce", "Apache Spark", "Apache Flink"]
+    },
+    {
+      "id": "secondary-sort",
+      "name": "二次排序",
+      "en": "Secondary Sort",
+      "aliases": [],
+      "def": "在按主键分区分组的同时，控制同主键内部记录的排列顺序，使 reducer 按预定次序收到数据。",
+      "detail": "在排序合并连接中，二次排序让维度表记录（如用户出生日期）总排在同键事实表记录（如按时间戳排序的点击流）之前，从而保证 reducer 能只用局部变量缓存维度信息并流式处理后续事件。",
+      "section": "sec_batch_join",
+      "importance": 2,
+      "systems": ["Hadoop MapReduce", "Apache Spark"]
+    },
+    {
+      "id": "dataframe",
+      "name": "数据框",
+      "en": "DataFrame",
+      "aliases": ["DataFrame"],
+      "def": "借鉴自 R 和 pandas 的强类型二维表编程接口，用链式关系算子方法替代冗长的 SQL 字符串。",
+      "detail": "分布式数据框（Spark、Flink、Daft）与本地 pandas 不同，通常不保全局行序也不带索引；Spark 会将其转换成逻辑查询计划经优化后执行，Daft 还基于 Apache Arrow 实现客户端与服务端混合计算。",
+      "section": "id287",
+      "importance": 2,
+      "systems": ["pandas", "Apache Spark", "Apache Flink", "Daft", "BigQuery DataFrames", "Snowpark"]
+    },
+    {
+      "id": "etl",
+      "name": "ETL 抽取-转换-加载",
+      "en": "Extract-Transform-Load",
+      "aliases": ["ETL", "ELT"],
+      "def": "从源系统抽取数据、清洗或重塑转换后加载至数据仓库或下游系统的数据集成流程。",
+      "detail": "批处理天生的高并行性与工作流调度器（如 Airflow）的重试、错误隔离和连接器生态，使 ETL/ELT 成为其核心阵地。如今转换与分析常共享 SparkSQL、Trino 或 DuckDB 等同一执行引擎。",
+      "section": "sec_batch_etl_usage",
+      "importance": 3,
+      "systems": ["Apache Airflow", "SparkSQL", "Trino", "DuckDB"]
+    },
+    {
+      "id": "olap",
+      "name": "OLAP 在线分析处理",
+      "en": "Online Analytical Processing",
+      "aliases": ["OLAP"],
+      "def": "针对大规模历史数据执行扫描、分组与聚合的分析型查询工作负载，涵盖定时预聚合与即席探索。",
+      "detail": "批处理引擎通过 SQL 支持运行预聚合任务构建多维数据集供 Druid、Pinot 使用，也直接支撑分析师和 Tableau、Looker、Superset 等工具的即席查询。",
+      "section": "sec_batch_olap",
+      "importance": 2,
+      "systems": ["Apache Spark", "Trino", "Apache Druid", "Apache Pinot", "Apache Superset"]
+    },
+    {
+      "id": "data-lakehouse",
+      "name": "数据湖仓",
+      "en": "Data Lakehouse",
+      "aliases": [],
+      "def": "直接在分布式文件系统或对象存储上依托开放表格式和目录服务管理表元数据、并用 SQL 引擎运行分析的架构。",
+      "detail": "借助 Apache Iceberg 等表格式和 Unity Catalog 等目录服务，批处理存储层获得了表名、类型与文件映射管理能力，使低成本对象存储也能直接承载数据仓库级别的 SQL OLAP 查询。",
+      "section": "sec_batch_olap",
+      "importance": 2,
+      "systems": ["Apache Iceberg", "Unity Catalog", "Apache Spark", "Trino"]
+    },
+    {
+      "id": "bulk-synchronous-parallel",
+      "name": "批量同步并行",
+      "en": "Bulk Synchronous Parallel",
+      "aliases": ["BSP", "Pregel 模型"],
+      "def": "通过超步迭代沿边在相邻顶点间传播状态直至收敛的分布式图批处理计算模型。",
+      "detail": "由 Google Pregel 论文推广，Apache Giraph、Spark GraphX 和 Flink Gelly 均实现该模型，广泛用于推荐引擎、PageRank 和排序系统等需要多轮迭代收敛的图分析任务。",
+      "section": "id290",
+      "importance": 2,
+      "systems": ["Google Pregel", "Apache Giraph", "Spark GraphX", "Flink Gelly"]
+    }
+  ],
+  "relations": [
+    { "from": "batch-processing", "to": "immutability", "type": "uses", "label": "以只读不可变输入为前提" },
+    { "from": "batch-processing", "to": "derived-data", "type": "enables", "label": "从头生成可重算的衍生数据" },
+    { "from": "immutability", "to": "human-fault-tolerance", "type": "enables", "label": "无副作用输入支持回滚代码重跑" },
+    { "from": "batch-processing", "to": "stream-processing", "type": "contrasts", "label": "处理有界数据 vs 持续无界流" },
+    { "from": "batch-processing", "to": "working-set", "type": "related", "label": "工作集大小决定内存聚合或外排" },
+    { "from": "log-structured-storage", "to": "shuffle", "type": "enables", "label": "内存排序刷段与多路归并同源" },
+    { "from": "distributed-filesystem", "to": "shared-nothing-architecture", "type": "implements", "label": "基于商用机与普通网络构建" },
+    { "from": "distributed-filesystem", "to": "replication", "type": "uses", "label": "多副本复制容忍商用硬件故障" },
+    { "from": "distributed-filesystem", "to": "erasure-coding", "type": "uses", "label": "纠删码以更低冗余开销恢复丢块" },
+    { "from": "object-storage", "to": "distributed-filesystem", "type": "contrasts", "label": "扁平不可变键值 vs 分层目录大块文件" },
+    { "from": "object-storage", "to": "separation-of-storage-and-compute", "type": "enables", "label": "解耦存储容量与计算集群弹性伸缩" },
+    { "from": "distributed-filesystem", "to": "data-locality", "type": "enables", "label": "可将任务调度到副本所在本地节点" },
+    { "from": "resource-scheduler", "to": "coordination-service", "type": "uses", "label": "用 ZooKeeper/etcd 存集群全局状态" },
+    { "from": "gang-scheduling", "to": "resource-scheduler", "type": "is-a", "label": "资源调度器的一种全量分配策略" },
+    { "from": "preemption", "to": "resource-scheduler", "type": "part-of", "label": "调度器回收低优任务保障高优作业" },
+    { "from": "preemption", "to": "checkpointing", "type": "causes", "label": "高频抢占凸显状态检查点的价值" },
+    { "from": "workflow-scheduling", "to": "resource-scheduler", "type": "contrasts", "label": "管跨作业 DAG 依赖 vs 管单作业任务" },
+    { "from": "backpressure", "to": "dataflow-engine", "type": "part-of", "label": "单作业内部直传数据时的流量控制" },
+    { "from": "dataflow-engine", "to": "mapreduce", "type": "contrasts", "label": "整图流水线与内存暂存替代死板写盘" },
+    { "from": "dataflow-engine", "to": "data-locality", "type": "uses", "label": "借全局图把生产与消费算子同机部署" },
+    { "from": "mapreduce", "to": "shuffle", "type": "uses", "label": "map 与 reduce 之间隐式执行混洗" },
+    { "from": "dataflow-engine", "to": "shuffle", "type": "uses", "label": "通过混洗实现分组、连接与聚合" },
+    { "from": "shuffle", "to": "sharding", "type": "uses", "label": "按键哈希路由到对应的目标分区" },
+    { "from": "sort-merge-join", "to": "shuffle", "type": "uses", "label": "将左右两表按连接键混洗汇集" },
+    { "from": "secondary-sort", "to": "sort-merge-join", "type": "enables", "label": "让维度记录先于事实事件到达 reducer" },
+    { "from": "dataframe", "to": "dataflow-engine", "type": "uses", "label": "经逻辑计划优化后下发数据流引擎执行" },
+    { "from": "etl", "to": "workflow-scheduling", "type": "uses", "label": "依托 DAG 编排器定时执行与故障重试" },
+    { "from": "data-lakehouse", "to": "object-storage", "type": "uses", "label": "在对象存储上叠加表格式与目录" },
+    { "from": "data-lakehouse", "to": "olap", "type": "enables", "label": "直接用 SQL 引擎在湖仓上跑分析" },
+    { "from": "olap", "to": "data-warehouse", "type": "related", "label": "云数仓与批处理引擎边界逐渐模糊" },
+    { "from": "bulk-synchronous-parallel", "to": "batch-processing", "type": "is-a", "label": "面向图迭代收敛的批处理计算模型" },
+    { "from": "derived-data", "to": "read-committed", "type": "uses", "label": "流消费端按完成信号控制可见性" }
+  ],
+  "comparisons": [
+    {
+      "title": "单机聚合两条路线：内存散列表 vs 外排归并",
+      "section": "id275",
+      "headers": ["维度", "内存散列表（如 Python 脚本）", "外排归并（如 Unix sort 管道）"],
+      "rows": [
+        ["数据结构", "每个不重复键占用一个内存槽位", "数据在列表中按出现次数重复存储并排序"],
+        ["瓶颈来源", "工作集大小（取决于不重复键的数量）", "磁盘顺序读取速度与外部归并开销"],
+        ["超出可用内存", "随机访问换页或内存溢出崩溃", "自动溢写有序段文件至磁盘再多路归并"],
+        ["适用规模", "工作集可装入单机内存（中小网站约 1 GB）", "工作集远超可用内存的超大单机文件"]
+      ],
+      "note": "单机硬件见顶后，外排思想继续延伸为分布式混洗。"
+    },
+    {
+      "title": "分布式文件系统（DFS）vs 对象存储",
+      "section": "id277",
+      "headers": ["维度", "分布式文件系统（HDFS 等）", "对象存储（Amazon S3 等）"],
+      "rows": [
+        ["目录与重命名", "有真实目录树，支持原子重命名、链接和文件锁", "无目录概念，仅支持前缀列举，重命名需复制后删除"],
+        ["数据修改", "分块存储，支持追加写等文件系统语义", "对象写入后不可变，通常需 put 整份覆盖（少数支持追加）"],
+        ["计算位置", "支持数据局部性，把计算派到存有块的节点", "存储与计算分离，计算集群跨网络读写对象"],
+        ["伸缩方式", "算力与存储盘绑定在同一集群内协同扩展", "CPU/内存与存储容量各自独立弹性伸缩"]
+      ],
+      "note": "即使借助 FUSE 或双接口暴露 POSIX 外观，底层一致性与性能特性仍有显著差异。"
+    },
+    {
+      "title": "MapReduce vs 数据流引擎（Spark / Flink）",
+      "section": "sec_batch_dataflow",
+      "headers": ["维度", "MapReduce", "数据流引擎（Spark / Flink）"],
+      "rows": [
+        ["作业划分", "每个步骤是独立作业，人工串联多步工作流", "整张工作流 DAG 作为单个作业统一调度优化"],
+        ["中间数据落盘", "作业间全量写入多副本 DFS 等待落盘完成", "优先驻留内存或溢写本地盘，免去跨机副本写入"],
+        ["排序时机", "每次 map 与 reduce 之间强制隐式排序", "只在分组、连接等确有需要处执行排序"],
+        ["流水线与进程", "必须等上游作业完全结束；每任务启新 JVM", "算子融合、流式边吐边算，复用常驻工作进程"]
+      ],
+      "note": "数据流引擎并未改变混洗等底层原语，而是消除了不必要落盘、排序与冷启动浪费。"
+    },
+    {
+      "title": "批处理衍生数据交付给线上系统的三种方式",
+      "section": "sec_batch_serving_derived",
+      "headers": ["方案", "典型做法", "优点", "风险与局限"],
+      "rows": [
+        ["任务内直写数据库", "在批任务里调客户端逐条或小批写入", "无需额外中间件，开发最直观", "极慢、易打挂线上库，且破坏全有或全无语义"],
+        ["经消息流投递", "写入 Kafka 等主题，线上库按需拉取", "顺序写友好、可限速缓冲、支持多下游与 DMZ 隔离", "需附加完成信号与可见性控制防半成品泄露"],
+        ["批量构建文件加载", "作业内生成 SST/数据库文件再原子切换", "吞吐极高，支持新旧数据集原子版本切换", "做细粒度增量更新困难，常需混合架构补足"]
+      ],
+      "note": "对同时需要全量切换和行级增量更新的系统，可采用 Venice 这类混合存储方案。"
+    }
+  ],
+  "pitfalls": [
+    {
+      "myth": "对象存储里的斜杠路径就是目录，可以像本地文件系统一样原子重命名目录或建空目录。",
+      "truth": "对象存储只有存储桶和扁平键，斜杠只是键名字符。前缀列举相当于递归列出所有后代对象，删光子对象后空目录不会保留，重命名目录必须逐一复制并删除其下全部对象，并非原子操作。",
+      "section": "id277"
+    },
+    {
+      "myth": "分布式计算里的混洗（shuffle）意思是像洗扑克牌一样把数据随机打散。",
+      "truth": "混洗毫无随机性，它本质上是输入和输出都分片的分布式确定性排序，把不同 mapper 产出的相同键汇总到同一 reducer 并严格排好序。",
+      "section": "sec_shuffle"
+    },
+    {
+      "myth": "分布式数据框和本地 pandas 用法一样，可以依赖行索引和行顺序搬迁代码。",
+      "truth": "本地 pandas 默认维护行索引和固定行序且立即执行；Spark、Flink 等分布式数据框一般没有全局顺序和索引，并会把链式调用转成逻辑计划优化执行，直接照搬可能在语义和性能上出乎意料。",
+      "section": "id287"
+    },
+    {
+      "myth": "只要批处理框架自己能容忍节点失败和重试，在任务里直接调用线上数据库客户端写入就不会出错。",
+      "truth": "批处理的全有或全无保证只覆盖自身控制的输出文件。一旦在任务里直接修改外部数据库，未完成作业的脏数据会提前暴露给线上查询，失败重跑还会造成重复写入，甚至压垮线上数据库。",
+      "section": "sec_batch_serving_derived"
+    },
+    {
+      "myth": "让批作业把输出推到 Kafka 主题，就能自动保证下游不会读到未完成作业的半截数据。",
+      "truth": "消息流只解决了写入缓冲、安全隔离与多消费者扇出。要保持全有或全无语义，批作业必须在结束时显式通知下游，流消费端在收到完成通知前必须对查询隐藏这批未提交数据。",
+      "section": "sec_batch_serving_derived"
+    }
+  ],
+  "quiz": [
+    {
+      "q": "批处理作业要求输入只读不可变、输出每次从头生成并避免外部副作用，这带来的“容忍人为失误”具体指什么？",
+      "options": [
+        "系统能自动发现并修复 SQL 或 Python 代码里的语法与逻辑错误",
+        "上线了有 bug 的代码并写坏输出后，只需回滚到旧版代码重新运行（或切回旧输出目录）就能恢复正确结果",
+        "当集群半数节点硬件同时宕机时，作业无需重试也能直接产出最终输出",
+        "即使线上数据库被误删了表，只要重跑批处理作业就可以恢复所有历史事务记录"
+      ],
+      "answer": 1,
+      "explain": "容忍人为失误针对的是错误代码写坏衍生数据的场景：因为输入没被破坏且无外部副作用，回滚代码重跑或切回旧目录（时间旅行）就能恢复，而读写事务数据库无法仅靠回滚代码撤销坏写入。",
+      "section": "sec_batch_unix"
+    },
+    {
+      "q": "统计一个 500 GB 的 Web 访问日志里最常出现的 Top 5 URL。假如日志总行数极大，但网站一共只有 20 万个不同的 URL，单机上用 Python 散列表和用 Unix sort 管道相比怎样？",
+      "options": [
+        "500 GB 远超单机内存，Python 散列表必然内存溢出，必须用 Unix sort 溢写磁盘",
+        "两者都必须把 500 GB 全部读进内存再排序，速度没有区别",
+        "作业工作集只取决于 20 万个不重复 URL 的大小，单机内存散列表完全放得下，比把 500 GB 全量排序更快",
+        "Python 散列表无法处理同一 URL 出现一百万次的热点键，必须先用 awk 去重"
+      ],
+      "answer": 2,
+      "explain": "散列表的工作集大小只取决于不同键的数量，20 万个 URL 加计数器轻松装进 1 GB 以内内存；Unix sort 则需要处理全部重复出现的 URL 条目，当工作集小于内存时散列表往往更占优。",
+      "section": "id275"
+    },
+    {
+      "q": "一个 900 MB 的文件存入默认块大小为 128 MB 的 HDFS 时，实际占用空间和块划分是怎样的？",
+      "options": [
+        "共 8 个块，最后一个未满的块也会强行占用整整 128 MB 本地磁盘空间",
+        "由于小于 1 GB，HDFS 会自动合并进全局单一共享大块中",
+        "由 7 个 128 MB 块和 1 个 4 MB 块组成，因为 DFS 构建在本地操作系统文件系统之上，不会浪费未填满的块空间",
+        "会被切分成 230,400 个 4,096 字节的块以兼容 Linux ext4"
+      ],
+      "answer": 2,
+      "explain": "物理存储设备需要整块写入，但分布式文件系统的大块建立在操作系统文件系统之上，900 MB = 7 * 128 MB + 4 MB，最后一个块只占用 4 MB 空间。大块主要用于降低 PB 级元数据量和寻道比例。",
+      "section": "sec_batch_dfs"
+    },
+    {
+      "q": "某团队把原本基于 HDFS 的批处理任务直接迁移到支持 S3 接口的对象存储上，若程序原先频繁执行“把临时目录改名为最终目录”的提交动作，迁移后会遇到什么问题？",
+      "options": [
+        "对象存储会把目录改名拆成逐个复制再删除底层对象，既不是原子操作，目录文件多时还会极慢",
+        "对象存储不支持前缀列举，程序无法找到临时目录下有哪些文件",
+        "对象存储单次只允许写入 4,096 字节，无法存放 Parquet 大文件",
+        "对象存储强制每次读取必须先加全局文件锁，导致吞吐下降"
+      ],
+      "answer": 0,
+      "explain": "对象存储没有真实目录也不支持原子重命名和文件锁；所谓重命名目录必须遍历并逐一复制旧键到新键后再删除旧对象，非原子且开销很大。",
+      "section": "id277"
+    },
+    {
+      "q": "一个 5 节点集群共有 160 个 CPU 核，当前收到两个各需 100 核的作业。如果调度器采用严格的成组调度（gang scheduling）并不断为先到作业预留空闲核，最可能带来什么副作用？",
+      "options": [
+        "作业只能以单核串行方式执行，无法利用多机并发",
+        "其他任务会趁机抢走已空闲的核，导致先到作业永远凑不够 100 核",
+        "会迫使操作系统禁用 Linux cgroups 隔离，引起安全漏洞",
+        "已空出的节点在凑齐 100 核前只能闲置拉低集群利用率，若两作业各自预留了一部分核还可能发生死锁"
+      ],
+      "answer": 3,
+      "explain": "预留核心直到凑足 100 核会造成节点空转；如果多个作业各自预留了一部分资源却都缺最后几核，就会相互等成死锁。不预留只干等则可能因不断被插队引发饥饿。",
+      "section": "id279"
+    },
+    {
+      "q": "公司有一套包含 80 个批处理作业的每日数据管道，其中部分作业靠 Spark 产出中间文件，再由 Python 调 Trino SQL 接力处理并汇总到 S3。为什么不能只靠 YARN ResourceManager 或 Spark 内置调度器完成整套编排？",
+      "options": [
+        "YARN 和 Spark 调度器只管理单次作业内部的任务调度，不管理跨越多个异构作业与团队的 DAG 依赖关系",
+        "YARN 和 Spark 调度器都不支持读取 S3 或 HDFS 上的输入文件",
+        "YARN 每次只能运行一个任务，无法同时调度 80 个任务",
+        "Spark 内置调度器要求所有作业必须用同一种编程语言编写且共用同一个 JVM"
+      ],
+      "answer": 0,
+      "explain": "资源调度器只负责单次提交的单个作业；跨多次作业、跨处理引擎与跨团队的依赖图（DAG）调度与重试监控，需要 Airflow、Dagster 或 Prefect 这类专门的工作流编排器。",
+      "section": "sec_batch_workflows"
+    },
+    {
+      "q": "某集群大量使用云厂商的竞价实例（Spot Instance）跑低优先级批处理作业。在这种抢占频繁的环境下，对比 MapReduce、Spark 和 Flink 处理中间数据的策略，哪项判断是准确的？",
+      "options": [
+        "Spark 每次算子输出都必须同步写三副本 DFS，因此完全免疫抢占影响",
+        "MapReduce 始终把中间数据写进分布式文件系统再让下游读，抗抢占稳健但 I/O 开销高；Spark 放内存/本地盘靠计算过程重算；Flink 靠定期检查点恢复",
+        "Flink 没有任何容错机制，只要有一个竞价实例被抢占就必须重启整条流水线",
+        "一旦使用竞价实例，所有框架都必须放弃单任务粒度重试，改回整作业重启"
+      ],
+      "answer": 1,
+      "explain": "MapReduce 靠写盘 DFS 隔离上下游，耐抢占但 I/O 沉重；Spark 把中间数据留内存/本地盘并记录计算过程，丢了可重算；Flink 通过周期性检查点保存状态快照来恢复。",
+      "section": "id281"
+    },
+    {
+      "q": "Spark、Flink 这类数据流引擎为什么在同样的数据处理逻辑上通常比传统多轮 MapReduce 快得多？以下哪项不是原因？",
+      "options": [
+        "只在真正需要的地方排序，不必在每个阶段之间强制插入排序",
+        "把整条 DAG 当成单个作业调度，能看清全局依赖把消费任务放在数据节点走共享内存，并复用现有工作进程",
+        "中间状态尽量留在内存或本地盘，上游吐出部分结果后下游就能立刻流水线启动",
+        "数据流引擎彻底取消了按键混洗（shuffle），所有连接都在单机内存里一次性完成"
+      ],
+      "answer": 3,
+      "explain": "数据流引擎执行分组和连接时内部仍然依赖混洗算法；它之所以快，是因为消除了无谓的全局排序、多副本 DFS 中间写盘、作业冷启动等待和每任务启新 JVM 的开销。",
+      "section": "sec_batch_dataflow"
+    },
+    {
+      "q": "在用 MapReduce 做用户点击日志与用户出生日期的排序合并连接（图 11-3）时，为什么要配合“二次排序”（secondary sort）？",
+      "options": [
+        "为了控制同一 user_id 内部记录到达 reducer 的先后顺序，让出生日期记录永远排在所有按时间排序的点击事件之前",
+        "为了把所有输出按照点击次数从高到低排好，省去最后一步 head 命令",
+        "为了让用户数量较少的分片先运行完，防止长尾节点触发抢占",
+        "为了让同一 user_id 的数据均匀打散到多个 reducer 机器上防止单点热点"
+      ],
+      "answer": 0,
+      "explain": "二次排序确保同键记录里来自用户表的维度记录（出生日期）排在最前面，reducer 只需用局部变量缓存这唯一一条维度信息，就能一路流式读取后续点击事件输出连接结果。",
+      "section": "sec_batch_join"
+    },
+    {
+      "q": "一位熟悉 Python pandas 的数据科学家把本地清洗脚本直接移植成分布式 Spark DataFrame 代码后，发现依赖行号对齐和立即打印中间结果的行为变了。根源是什么？",
+      "options": [
+        "Spark DataFrame 只支持字符串类型列，不支持数值运算",
+        "本地 pandas 带行索引和行序且方法调用即执行；分布式 DataFrame 通常无全局行索引和顺序，Spark 还会先把调用转成逻辑查询计划优化后再执行",
+        "Spark DataFrame 每次操作都会先把全部集群数据下载到笔记本电脑的本地内存里",
+        "Spark DataFrame 本质上只是在后台把代码翻译成 Bash 的 awk 和 sed 管道"
+      ],
+      "answer": 1,
+      "explain": "分布式数据集分散在多个分片上，通常不维持局部 pandas 那样的全局顺序和行索引；同时 Spark 会将链式操作编译为查询计划并经优化器改写后才在数据流引擎上真正运行。",
+      "section": "id287"
+    },
+    {
+      "q": "批处理产出一份用户商品推荐表，以下哪种方式最适合将其交付给承受高并发线上流量的服务系统，同时保持干净的发布语义？",
+      "options": [
+        "在每个 Spark 并行任务里实例化生产数据库客户端，算出一条推荐就立即 upsert 一条",
+        "让线上用户每次请求实时触发一次批处理作业现算结果",
+        "写入 Kafka 等流系统（配合完成信号与读已提交式可见性控制），或直接在批作业内构建好数据库/SST 文件再批量加载切换",
+        "先把所有结果放进 ZooKeeper 临时节点，再让线上应用服务器订阅全部推荐数据"
+      ],
+      "answer": 2,
+      "explain": "任务内直写线上库速度极慢、容易压垮线上库，还会泄露半截或重复数据；走带完成通知的消息流或作业内构建好数据库文件做批量原子切换才是工程正解。",
+      "section": "sec_batch_serving_derived"
+    },
+    {
+      "q": "某团队想把批处理管道和云数据仓库选型合并。根据本章讨论，哪类工作负载最不适合纯靠列式存储的云数据仓库硬写 SQL 来完成？",
+      "options": [
+        "对十亿行销售订单表按地区和月份做汇总统计（GROUP BY + SUM）",
+        "按天定时执行 ETL 过滤、字段投影并写入聚合后的数据集市",
+        "连接事实表和维度表生成面向 BI 仪表板的预聚合 OLAP 多维数据集",
+        "执行多轮迭代的 PageRank 图算法、复杂机器学习以及图像/视频/音频等多模态 AI 数据预处理"
+      ],
+      "answer": 3,
+      "explain": "扫描聚合与常规关系 ETL 正是列式云数据仓库的强项；而迭代图算法（如 BSP/Pregel）、复杂 ML 训练和音视频/图片等多模态逐条预处理用 SQL 写别扭，且在列式数仓上逐行计算效率与成本通常不如 Spark/Flink/Ray。",
+      "section": "sec_batch_query_lanauges"
+    }
+  ],
+  "flashcards": [
+    { "front": "批处理系统的核心性能指标是什么？与在线系统有何区别？", "back": "批处理追求高吞吐量（单位时间处理的数据量），作业可跑数分钟至数天；在线系统则以低响应时间（延迟）为主要指标。", "section": "sec_batch_unix" },
+    { "front": "什么是容忍人为失误（human fault tolerance）？", "back": "批处理把输入视为不可变并避免外部副作用，代码出错污染输出时，只需回滚代码重跑或切回旧目录（时间旅行）即可恢复。", "section": "sec_batch_etl_usage" },
+    { "front": "决定内存散列表聚合能否装下的关键指标是什么？", "back": "作业的工作集（working set），即不重复键的数量而非总记录数。超出可用内存后应改用外排归并利用顺序盘 I/O。", "section": "id275" },
+    { "front": "为什么分布式文件系统（如 HDFS 128 MB）的块比本地文件系统（ext4 4 KB）大得多？", "back": "在 PB 级数据下，大块能大幅减少需要跟踪的元数据条目数，并把磁盘寻道耗时占传输时间的比例压到极低。", "section": "sec_batch_dfs" },
+    { "front": "HDFS 存一个 900 MB 文件（块大小 128 MB）时，最后一个块占多大本地磁盘？", "back": "只占 4 MB（7 个 128 MB 块 + 1 个 4 MB 块）。DFS 构建在本地操作系统文件系统之上，不浪费未填满块的剩余空间。", "section": "sec_batch_dfs" },
+    { "front": "除了全量多副本复制，DFS 还有哪种节省存储空间的容错手段？", "back": "使用 Reed–Solomon 等纠删码（erasure coding），以低于完整多副本的存储开销在块丢失时计算恢复数据。", "section": "sec_batch_dfs" },
+    { "front": "对象存储（如 S3）和 POSIX 文件系统在“目录”和“重命名”上有什么本质区别？", "back": "对象存储没有目录，斜杠只是对象键一部分；前缀 list 是递归列举，不支持原子重命名（重命名需逐个复制对象再删旧键）。", "section": "id277" },
+    { "front": "对象存储为什么推动了存储与计算分离？", "back": "计算节点通过高速网络读写远端对象而不再绑定数据所在磁盘，使 CPU/内存资源与存储容量可以彼此独立弹性伸缩。", "section": "id277" },
+    { "front": "Kubernetes 与 YARN 这类作业编排器包含哪三个核心组件？", "back": "任务执行器（NodeManager/kubelet，配合 cgroups 隔离）、资源管理器（用 ZooKeeper/etcd 存全局状态）和调度器。", "section": "id278" },
+    { "front": "成组调度（gang scheduling）有什么风险？", "back": "凑齐全部核心前已空出的节点会白白闲置拉低利用率；如果多个作业各自预留了一部分核又凑不齐总数，还会引发死锁。", "section": "id279" },
+    { "front": "作业编排器（YARN/K8s）和工作流编排器（Airflow/Dagster/Prefect）管辖范围有何不同？", "back": "前者只调度单一作业内的任务资源；后者管理由 50~100+ 个相互依赖作业组成的 DAG 工作流、跨团队调度与上游等待。", "section": "sec_batch_workflows" },
+    { "front": "什么是竞价实例/可抢占实例，它和批处理为什么很搭？", "back": "云厂商低价出售闲置容量的低优先级虚机，高优任务到来时可随时抢占终止。批处理时效要求松且支持单任务重跑，非常适合拿它降本。", "section": "id281" },
+    { "front": "Spark 和 Flink 面对中间数据丢失分别怎么恢复？", "back": "Spark 记录中间数据的计算过程并只重算受损部分；Flink 定期对任务状态做检查点（checkpoint）快照，恢复后从检查点重放。", "section": "id281" },
+    { "front": "MapReduce 的四个执行阶段依次是什么？", "back": "切分输入为记录 → 无状态 mapper 提取键值对 → 框架隐式按键排序 → reducer 接收同一键的值迭代器合并输出。", "section": "sec_batch_mapreduce" },
+    { "front": "说出数据流引擎（Spark/Flink）比 MapReduce 快的至少三点原因。", "back": "仅在必要处排序、融合连续无重分片算子、利用全局依赖做局部性优化、中间结果留内存/本地盘、流水线边吐边算、复用工作进程。", "section": "sec_batch_dataflow" },
+    { "front": "混洗（shuffle）到底是随机打散还是排序？它内部怎么实现？", "back": "是分布式确定性分片排序，不带任何随机性。Map 端按键哈希分文件并在本地排序写段，Reduce 端跨机拉取各自文件多路归并。", "section": "sec_shuffle" },
+    { "front": "排序合并连接中，二次排序（secondary sort）解决了什么问题？", "back": "保证同连接键下维度表记录（如用户出生日期）最先到达 reducer，之后才是按时间戳排好序的点击事件，reducer 只需存一条用户信息即可流式连接。", "section": "sec_batch_join" },
+    { "front": "数据湖仓（data lakehouse）靠什么把对象存储上的原始文件变成可查询的 SQL 表？", "back": "靠 Apache Iceberg 等开放表格式与 Unity Catalog 等目录服务维护表名称、类型与文件映射，再配合 Spark/Trino 等查询引擎。", "section": "sec_batch_olap" },
+    { "front": "分布式图处理常用的 BSP（Pregel）模型是怎么计算的？", "back": "以同步迭代超步沿图边向相邻顶点传递和聚合状态，直到满足收敛条件或再无边可遍历，代表实现有 Giraph、GraphX 和 Gelly。", "section": "id290" },
+    { "front": "如果经 Kafka 向线上数据库投递批处理衍生数据，如何保证“全有或全无”对外可见性？", "back": "批作业全部完成后发出完成信号，流消费者在收到完成信号之前，必须像读已提交事务一样把已接收的未完成数据对查询隐藏。", "section": "sec_batch_serving_derived" }
+  ],
+  "systems": [
+    { "name": "GNU Coreutils (awk/sort/uniq)", "role": "单机 Unix 命令行批处理工具链，其中 sort 支持自动磁盘溢写与多核并行排序" },
+    { "name": "HDFS", "role": "经典无共享分布式文件系统，采用 128 MB 大块、NameNode 元数据与 DataNode 本地副本，支持纠删码" },
+    { "name": "JuiceFS / DeepSeek 3FS", "role": "现代分布式文件系统代表：JuiceFS 提供 4 MB 分块与多级缓存，3FS 将元数据存进 FoundationDB" },
+    { "name": "Amazon S3 (含 S3 Express One Zone)", "role": "对象存储事实标准，推动存算分离与可插拔协议生态；Express One Zone 把延迟压低至个位数毫秒" },
+    { "name": "Kubernetes / Hadoop YARN", "role": "分布式作业编排器，结合 kubelet/NodeManager、cgroups 隔离和 etcd/ZooKeeper 调度集群任务" },
+    { "name": "Airflow / Dagster / Prefect", "role": "现代通用工作流调度器，取代 Oozie/Azkaban 管理跨系统多作业 DAG 依赖与重试" },
+    { "name": "Hadoop MapReduce", "role": "源自 Google 2004 年论文的初代分布式批处理模型，靠隐式混洗排序但因强制落盘 DFS 而渐趋淘汰" },
+    { "name": "Apache Spark / Apache Flink", "role": "主流分布式数据流引擎，支持整图优化、内存与检查点容错、SQL、DataFrame 与 MLlib/GraphX/Gelly" },
+    { "name": "Google BigQuery / Snowflake", "role": "云原生可伸缩数据仓库，与批处理系统在存储、混洗、SQL 优化与 DataFrame 支持上高度合流" },
+    { "name": "Trino / DuckDB / Hive", "role": "代表性 SQL 查询引擎，在 ETL 管道与数据湖仓 OLAP 分析中承担基于代价优化的分布式或单机查询" },
+    { "name": "Apache Iceberg / Unity Catalog", "role": "开放表格式与数据目录服务，管理文件到表的映射与元数据，构成数据湖仓底座" },
+    { "name": "Daft / Apache Arrow / pandas", "role": "数据框与列式内存格式生态，Daft 基于 Arrow 打通客户端小数据与服务端集群混合执行" },
+    { "name": "Ray / Kubeflow / Flyte", "role": "面向 AI 与大语言模型预训练、特征工程、批量推理及微调（如 OpenAI 训练 ChatGPT）的批处理框架" },
+    { "name": "Apache Kafka / TiDB Lightning / RocksDB / Venice", "role": "批处理对外交付衍生数据的通道与目标存储，支持限速流式摄取、SST 批量导入与原子版本切换" }
+  ],
+  "demoIdeas": [
+    {
+      "title": "单机工作集边界模拟器：散列表 vs 外排归并",
+      "section": "id275",
+      "description": "让读者调节日志总行数、不重复 URL 数量（工作集）和可用内存上限，实时对比 Python 内存散列表的内存占用与溢出节点，以及 Unix sort 切段写盘再多路归并的磁盘顺序 I/O 过程。"
+    },
+    {
+      "title": "混洗（Shuffle）与二次排序合并连接交互动画",
+      "section": "sec_batch_join",
+      "description": "对应图 11-1 和图 11-3，展示 m1~m3 Mapper 如何对 user_id 哈希分区并本地排序，在同键内通过二次排序把出生日期排在点击事件前，再由 Reducer 跨机拉取归并并流式完成零网络请求的连接。"
+    },
+    {
+      "title": "集群资源调度与抢占博弈演示",
+      "section": "id279",
+      "description": "模拟 160 核集群同时涌入多个大作业与竞价任务，让读者切换平分并发、成组调度（观察节点空置与死锁）和抢占策略，直观看到集群利用率与失败任务重算成本的权衡。"
+    }
+  ]
+}

@@ -1,0 +1,1391 @@
+{
+  "id": "ch6",
+  "num": 6,
+  "part": "II",
+  "title": "数据复制",
+  "titleEn": "Replication",
+  "tagline": "单主、多主与无主三种复制路线的延迟、容错与冲突权衡",
+  "coreQuestions": [
+    "单主复制如何通过同步配置、新副本搭建与故障切换平衡持久性与可用性？",
+    "异步复制延迟会带来哪些读取异常，读己之写、单调读和一致前缀读分别保证什么？",
+    "多主复制和离线同步引擎怎样用 LWW、兄弟值、CRDT 与 OT 解决并发写入冲突？",
+    "无主复制为何没有绝对强一致保证，又怎样靠读写仲裁、读修复和版本向量维持收敛？"
+  ],
+  "summary": "多台机器保存相同数据能降低延迟、提高可用性并分担读负载，复制的真正难点在于同步数据变更。本章先讲单主复制，剖析同步与半同步、新副本搭建、故障切换与脑裂风险，以及语句、WAL 和逻辑日志三种实现；随后剖析异步复制延迟引发的读己之写、单调读与一致前缀读异常。接着进入多主复制，讨论跨地域部署、复制拓扑与同步引擎，对比 LWW、手动兄弟值、CRDT 与 OT 等冲突解决策略。最后讲解无主复制的读写仲裁、读修复、提示移交与宽松仲裁，并用先发生关系与版本向量精确检测并发写入。",
+  "takeaways": [
+    "复制的难点不在于拷贝静态数据，而在于节点失效、网络延迟和并发下同步持续变化的数据。",
+    "单主复制把写顺序收束到唯一领导者，简单且能支持强一致；但半同步防不住同步节点卡死阻塞，异步切换则可能丢掉已确认写入。",
+    "复制不等价于备份：误删会同步到全部副本，只有保留历史快照的备份或对象存储归档才能回退。",
+    "最终一致性只保证停止写入后终究一致而不设时间上限，因此应用常需读己之写、单调读或一致前缀读。",
+    "多主复制换来本地低延迟写入与离线可用性，代价是失去唯一性或余额非负等全局约束，并必须解决并发冲突。",
+    "LWW 实质是随机保留一个并发写入并静默丢弃其余写入；要无损自动合并，需依据数据类型选用 CRDT 或 OT。",
+    "无主复制没有故障切换，靠并行请求对冲应对慢节点和灰色失效；但即使满足 w + r > n，仍有多重边缘情况会打破强一致预期。",
+    "并发由因果而非物理时钟重叠决定：只要两项操作互不知晓即为并发，版本向量可在多副本间精确区分覆盖与并发。"
+  ],
+  "sections": [
+    {
+      "id": "sec_replication_leader",
+      "gist": "所有写入由唯一领导者处理并生成变更流，追随者按相同顺序回放且只读。",
+      "points": [
+        "多副本系统常用主备模型：客户端只能写领导者，读请求可发给领导者或任一追随者。",
+        "领导者把每次本地写入发进复制日志，追随者按完全相同的顺序应用变更以保持同步。",
+        "PostgreSQL、MySQL、MongoDB、Kafka 以及基于 Raft 的 CockroachDB、TiDB 等均采用单主模型。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_replication_sync_async",
+      "gist": "同步保数据不丢但怕慢节点卡死写，实践多用半同步或完全异步。",
+      "points": [
+        "同步复制下领导者等追随者确认后才向客户端报成功，缺点是同步节点故障会阻塞所有写入。",
+        "把全部追随者设为同步极不可靠，实际常设一个追随者同步、其余异步，即半同步配置。",
+        "完全异步配置下领导者故障切换会丢失未复制写入，换来即使追随者全落后仍能持续写入。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_replication_new_replica",
+      "gist": "在线搭建新副本靠一致快照配精确日志位点，也可用对象存储归档或做主存储。",
+      "points": [
+        "直接拷变化中的数据文件会错乱，正确做法是取一致快照、拷到新节点，再按 LSN、binlog 位点或 GTID 追平后续变更。",
+        "复制日志和快照可归档到对象存储（如 WAL-G、Litestream）兼作备份与恢复来源。",
+        "越来越多系统直接以对象存储为主存储甚至采用零磁盘架构，借条件写入简化复制但需权衡延迟与 API 成本。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_replication_failover",
+      "gist": "节点会因意外故障或计划维护停机，高可用设计需分别处理追随者与领导者失效。",
+      "points": [
+        "逐台滚动重启需要系统在个别节点离线时照常运转并减小影响。",
+        "在基于领导者的复制里，追随者失效和领导者失效的恢复机制和风险截然不同。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "follower-failure-catch-up-recovery",
+      "gist": "追随者靠本地日志记下最后处理位置，重连后向领导者拉取断线期间变更即可追赶。",
+      "points": [
+        "追随者重启或断网恢复后，依据本地日志中最后一个事务位置继续向领导者索要后续变更。",
+        "离线过久或写吞吐极高时，领导者面临留存日志撑满磁盘或删日志迫使追随者重走备份恢复的两难。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "leader-failure-failover",
+      "gist": "领导者失效需超时检测、选新主并切路由，极易出现丢写入、外键错配与脑裂。",
+      "points": [
+        "自动故障切换分三步：超时判定失联、选出数据最新的新领导者、重配路由并迫使旧领导者降级。",
+        "异步复制切主会丢弃未复制写入；GitHub 曾因 MySQL 自增主键回退与 Redis 不一致导致数据泄露。",
+        "超时过短引发抖动切换，过长拖慢恢复，双主并存的脑裂还需借助 STONITH 等栅栏机制防范。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_replication_implementation",
+      "gist": "领导者向追随者传递复制日志主要有三种底层方式，各有耦合度与兼容性取舍。",
+      "points": [
+        "实践中有基于语句、WAL 物理日志传输和逻辑（基于行）日志复制三条路径。",
+        "不同路径在日志大小、非确定性限制、跨版本零停机升级和外部系统解析上差别很大。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "statement-based-replication",
+      "gist": "直接转发写 SQL 语句虽紧凑，但非确定性函数、并发顺序和副作用极易破坏一致。",
+      "points": [
+        "调用 NOW()、RAND()、自增列或依赖已有行数据的语句，在各副本执行结果可能不同。",
+        "领导者把非确定性函数替换为固定返回值可绕过部分问题，近似于状态机复制。",
+        "MySQL 5.1 以前默认用它，如今遇非确定性自动切为基于行；VoltDB 仍用它但强制确定性事务。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "write-ahead-log-wal-shipping",
+      "gist": "直接把存储引擎的物理 WAL 传给追随者，但紧耦合磁盘字节格式阻碍不停机升级。",
+      "points": [
+        "WAL 包含恢复 B 树所需的全部磁盘块字节修改记录，可直接复用到网络复制。",
+        "PostgreSQL 和 Oracle 采用 WAL 传输，缺点是与存储引擎内部格式深度绑定。",
+        "若跨版本存储格式不兼容，主从不能混跑不同版本，数据库升级就不得不停机。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "logical-row-based-log-replication",
+      "gist": "逻辑日志按行记录增删改值，与存储引擎解耦以支持零停机升级和外部 CDC 解析。",
+      "points": [
+        "逻辑日志对插入记全部新列、对删除记主键或旧值、对更新记标识与变更后的列值。",
+        "MySQL 在 WAL 外维护基于行的 binlog，PostgreSQL 将物理 WAL 解码为行事件。",
+        "与存储格式解耦更容易前后兼容实现滚动升级，也便于数据仓库和缓存通过 CDC 解析。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_replication_lag",
+      "gist": "异步从库可做读伸缩，但复制延迟只保最终一致，负载一高便暴露各类陈旧读取。",
+      "points": [
+        "读多写少负载把只读查询分摊到异步追随者可提升吞吐，因为全同步在节点多时极易写阻塞。",
+        "停止写入后追随者终究会赶上，这种不限定延迟上限的保证称为最终一致性。",
+        "健康时延迟不到一秒，一旦过载或网络波动延迟拉长到数分钟，应用便会撞上明显异常。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_replication_ryw",
+      "gist": "读己之写保证用户提交修改后立即刷新页面能看到，常用写主路由或时间戳追踪。",
+      "points": [
+        "可按内容归属路由（如自己的资料走领导者，别人的走追随者），或写后一分钟内读走领导者。",
+        "客户端也可携带逻辑或物理写入时间戳，由副本检查是否同步到位再响应。",
+        "同一用户跨电脑与手机访问时，时间戳元数据须集中存储，且需把多设备路由至同一地区。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_replication_monotonic_reads",
+      "gist": "单调读防止用户先后命中新旧不同副本看到时光倒流，常靠固定用户到同一副本实现。",
+      "points": [
+        "如果刷新请求随机路由到先新后旧的追随者，刚出现的评论会突然消失。",
+        "单调读不阻止读到旧数据，但保证同一用户的连续读取不会从较新状态退回更旧状态。",
+        "把同一用户按 ID 哈希固定路由到同一只读副本即可实现，该副本故障时再切换。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_replication_consistent_prefix",
+      "gist": "一致前缀读保证读取顺序不违背写入因果，在各分片独立复制时尤易失守。",
+      "points": [
+        "当因果相关的问答落在不同复制分片且速度不同时，旁听者可能先看到回答后看到提问。",
+        "一致前缀读承诺一串按序发生的写入在读取时也保持原有因果先后顺序。",
+        "解法包括把有因果关联的写入放进同一个分片，或用版本向量等算法显式跟踪因果。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "id131",
+      "gist": "别把异步复制当同步用：若应用不能容忍延迟异常，应提供强保障或选强一致库。",
+      "points": [
+        "在应用层手工打补丁路由主从复杂且易出错，异步假装同步迟早酿成故障。",
+        "提供线性一致与 ACID 事务的 NewSQL 系统可让开发者按单机模型思考。",
+        "即便如此，弱一致复制在抗网络中断与低开销上仍有不可替代的场景。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_replication_multi_leader",
+      "gist": "多主复制允许多个节点同时收写并互相同步，实践主要讨论异步模式。",
+      "points": [
+        "单主复制一旦连不上唯一领导者就无法写入，多主允许每个领导者接收写入再互相转发。",
+        "同步多主复制遇链路中断同样会写阻塞，模型与单主近乎相同，因此焦点在异步多主。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_replication_multi_dc",
+      "gist": "跨地域每区设一个领导者能本地低延迟写并抗断网，代价是弱一致与配置陷阱。",
+      "points": [
+        "单地区很少需要多主；跨地区部署时本地写再异步跨区同步可隐藏跨洋延迟、扛住地区停机。",
+        "多主系统无法跨区强制执行余额非负、用户名唯一等全局不变式。",
+        "许多数据库的多主是后加特性，自增键、触发器和完整性约束常埋有隐患。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_replication_topologies",
+      "gist": "三主以上可采用全对全、环形或星形拓扑，环形和星形靠节点 ID 标记防循环复制。",
+      "points": [
+        "两个领导者只能双向互传；三个及以上时可按需求选用全对全、环形或星形/树形拓扑。",
+        "环形和星形里变更经多跳转发，每条记录需携带途经节点 ID 列表，节点见到自身 ID 即丢弃防死循环。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "problems-with-different-topologies",
+      "gist": "环形和星形怕单节点断链，全对全容错好却会因网络超车颠倒因果顺序。",
+      "points": [
+        "环形或星形拓扑中任意一个节点宕机，就会阻断其他节点间的复制流直至手工重配。",
+        "全对全拓扑多路径容错更好，但不同链路速度差异可能让更新消息比插入消息先抵达第三节点。",
+        "物理时间戳不可靠，需靠版本向量等技术排序，而不少多主产品并未正确处理此问题。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_replication_offline_clients",
+      "gist": "离线客户端把多主复制推向极致：每台设备即一个独立领导者，连网后再异步同步。",
+      "points": [
+        "手机或笔记本上的日历应用需在断网时照常读写，本地副本充当领导者。",
+        "离线时复制延迟可达数小时甚至数天，联网后再与服务器及其他设备同步合并。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "real-time-collaboration-offline-first-and-local-first-apps",
+      "gist": "实时协作与本地优先应用共用同套同步基础设施，本地优先还要求脱离原服务商仍可用。",
+      "points": [
+        "Google Docs、Figma、Linear 等不等服务器确认即改界面，本质上已是浏览器标签页间的多主系统。",
+        "负责捕获本地变更、后台同步并合并冲突的库称为同步引擎，可实现离线优先应用。",
+        "本地优先软件更进一步，即便开发者关停云端服务（如采用开放协议或像 Git 一样），用户仍可继续协作。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "pros-and-cons-of-sync-engines",
+      "gist": "同步引擎响应快、天然离线且编程简单，但客户端需能装下所需数据。",
+      "points": [
+        "数据在本地让交互响应快、天然离线可用、省去每次 RPC 失败处理，并适合配合响应式界面实时刷新。",
+        "前提是能把用户所需数据全量同步到终端，像完整电商商品目录就放不下。",
+        "现成方案从专有后端 Firestore/Realm/Ditto 到开源 PouchDB、Automerge、Yjs 均已成熟。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_replication_write_conflicts",
+      "gist": "多主复制的核心难题是不同副本并发修改同一数据，合并时产生需要裁决的写冲突。",
+      "points": [
+        "两位用户各自在不同领导者上把页面标题从 A 改为 B 和 C，写入均已本地成功，异步复制时撞车。",
+        "并发的关键不在于物理时刻是否重叠，而在于各自执行时互不知晓对方写入已经生效。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "conflict-avoidance",
+      "gist": "把某条记录的所有写入固定路由到同一领导者可避免冲突，但切主或改路由仍会破防。",
+      "points": [
+        "例如同一用户的请求始终发往其主地区领导者，在单用户视角下退化为无冲突的单主复制。",
+        "当地区故障切换或用户迁徙改变路由时，切换瞬间的并发写仍会触发冲突；奇数/偶数分配法只解决自增 ID。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_replication_lww",
+      "gist": "最后写入者胜用最大时间戳裁决冲突，实质是随机保留一个写入而静默丢弃其他成功写入。",
+      "points": [
+        "并发写入原本就没有客观先后顺序，按时间戳取大者只是强行选出一个胜者保证副本收敛。",
+        "适合仅插入 UUID 键且不更新的场景，若不允许静默丢更新则不能用 LWW。",
+        "依赖物理时钟时还受时钟偏差影响，时钟快节点写入的值会压制真实更晚的写入。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "manual-conflict-resolution",
+      "gist": "保留所有并发兄弟值供应用或用户手动合并不会丢写，但接口别扭且幼稚合并易出怪状。",
+      "points": [
+        "CouchDB 等保存多个兄弟值在下次读取时一并返回，应用合并后再写回消解冲突。",
+        "返回单值变成返回数组加重应用和用户负担；如果多个节点同时自行解决还会再生次生冲突（如 B/C/C/B）。",
+        "早期亚马逊购物车按并集合并兄弟值，导致不同设备各自删除的商品在合并后集体复活。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "automatic-conflict-resolution",
+      "gist": "针对文本、集合、计数器和键值映射设计专用自动合并算法，让各副本按任意顺序收敛。",
+      "points": [
+        "文本可合并增删字符，集合跟踪元素删除墓碑避开购物车复活异常，计数器分别累加增减次数。",
+        "自动合并保证只要收到同一组写入，不管抵达顺序如何，所有副本最终收敛到同一状态。",
+        "但遇到如列表上限最多 5 项这类全局约束时，自动合并仍不得不丢弃部分并发写入。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_replication_crdts",
+      "gist": "OT 靠变换下标、CRDT 靠不变 ID，自动合并协同并发更新。",
+      "points": [
+        "在“ice”首尾并发插入“n”和“!”时，OT 把后一操作的索引从 3 变换为 4 避免变成“nic!e”。",
+        "CRDT 给每个字符分配不可变唯一 ID 并携带前驱 ID（如 3A 或 nil），无需变换操作即可按序收敛。",
+        "OT 多用于 Google Docs、ShareDB 等文本实时编辑，CRDT 广泛用于 Redis、Riak、Automerge 和 Yjs。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "what-is-a-conflict",
+      "gist": "除了改同一字段的显性冲突，跨记录隐性约束破坏（如会议室重复预订）更难察觉。",
+      "points": [
+        "会议室预订系统即便写前检查过空闲，在不同领导者上并发插入同时段预订依然冲突。",
+        "这类与业务不变式相关的隐性冲突需要结合第 8 章事务与第 13 章因果排序进一步处理。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_replication_leaderless",
+      "gist": "无主复制放弃领导者概念，由客户端或协调者直接向多个副本并行读写且不排全局序。",
+      "points": [
+        "2007 年亚马逊 Dynamo 论文复兴了无主架构，衍生出 Riak、Cassandra、ScyllaDB 等 Dynamo 风格数据库。",
+        "需区分论文中的 Dynamo 与云服务 DynamoDB：后者底层实际采用基于 Multi-Paxos 的单主复制。",
+        "协调者只代客户端转发请求而不强制规定写入顺序，彻底改变了一致性与容错模式。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "id287",
+      "gist": "无主数据库没有故障切换，节点停机时靠多数响应成功，读取时也并行查多副本挑最新值。",
+      "points": [
+        "写入并行发往全部副本，只要达到约定数量的副本确认成功即返回，直接跳过宕机节点。",
+        "恢复节点可能保存旧值，因此读请求也必须并行问多个副本，并按版本号或时间戳挑最新版本。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_replication_read_repair",
+      "gist": "错过的写入靠客户端读修复、临时节点提示移交和后台反熵三种机制逐步补齐。",
+      "points": [
+        "读修复由客户端在并行读取发现某副本版本号落后时顺手写回最新值，适合热点读取数据。",
+        "提示移交让在线副本替离线副本暂存写入提示，待目标恢复后再转交过去，覆盖冷数据。",
+        "反熵在后台定期比对副本差异并拷贝缺失数据，不保写入顺序且传播延迟可能较长。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_replication_quorum_condition",
+      "gist": "只要写确认数 w 与读查询数 r 满足 w + r > n，读写节点集必相交。",
+      "points": [
+        "有 n 个副本时，w + r > n 保证读取查询的 r 个节点中至少有一个落在最近写入成功的 w 个节点里。",
+        "典型配置取奇数 n（3 或 5）并令 w = r = (n + 1)/2；读多写少也可设为 w = n, r = 1，但单节点挂就不可写。",
+        "实际请求仍并行发给全部分配节点 n，w 和 r 只决定等待多少个成功响应即返回。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_replication_quorum_limitations",
+      "gist": "满足 w + r > n 仍不保强一致，旧副本恢复、再平衡和未回滚写皆可击穿。",
+      "points": [
+        "仲裁只要求读写集合相交（未必是多数）；若调小为 w + r <= n 则换取更低延迟与更高可用性。",
+        "新副本挂掉后从旧副本恢复、分片再平衡期间节点视图不一致、读写并发交错都会破坏仲裁。",
+        "成功数不到 w 而报失败的写入不会回滚已写副本，之后读取可能读出这次已报错失败的值。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "monitoring-staleness",
+      "gist": "单主可按日志位置差精确度量复制延迟，无主没有全局写序使陈旧度监控困难得多。",
+      "points": [
+        "领导者与追随者按同序应用写入，只要用主从日志位置相减就能精确告警延迟。",
+        "无主系统各节点写入顺序不一，只能观察提示数量等粗略指标，难以量化“最终”究竟有多远。"
+      ],
+      "importance": 1
+    },
+    {
+      "id": "sec_replication_leaderless_perf",
+      "gist": "无主靠请求对冲无视慢节点与灰色失效，代价是一致性弱、大仲裁拖慢与全断网宽松写入。",
+      "points": [
+        "无需判断何时触发故障切换，并行请求直接采用最先返回的 r 或 w 个响应，天然削平尾部延迟和灰色失效。",
+        "仲裁越大会增加撞上慢副本的概率；大范围断网凑不够法定人数时，宽松仲裁（ANY）允许暂写其他可达节点。",
+        "抗断网能力上多主本地写最强、无主仲裁折中兼顾读新率，单主最强一致但系于领导者单点。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "multi-region-operation",
+      "gist": "无主复制也适合跨区，Cassandra 按级别选仲裁范围，Riak 仅本地仲裁。",
+      "points": [
+        "Cassandra 和 ScyllaDB 向所有地区写副本，让客户端选择全局法定人数、每区各自凑够或仅本区仲裁。",
+        "仅要求本区法定人数能避开跨洋延迟，但跨区读到旧数据的概率随之上升。",
+        "Riak 将客户端读写与 n 个副本全部限制在本地区，地区间在后台用类似多主的方式异步复制。"
+      ],
+      "importance": 2
+    },
+    {
+      "id": "sec_replication_concurrent",
+      "gist": "无主系统收写顺序不固定，直接覆盖会永久分叉，时间戳也分不出并发。",
+      "points": [
+        "网络延迟和节点故障导致三个节点收到 A、B 写入的顺序不同，直接覆写会使状态永远分叉。",
+        "LWW 只按时间戳覆盖虽然能强制收敛，但无法分辨两次写是先后依赖还是彼此不知情的真并发。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "sec_replication_happens_before",
+      "gist": "B 依赖 A 则 A 先发生于 B，互不知晓即为并发，与物理时间无关。",
+      "points": [
+        "任意两次操作只有三种关系：A 先发生于 B、B 先发生于 A，或者 A 与 B 并发。",
+        "先发生关系决定因果覆盖（后者覆盖前者），并发关系则是必须保留并解决的冲突。",
+        "只要网络延迟或断网导致写 B 时不知写 A 已存在，即便物理时间相隔很久仍属并发。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "capturing-the-happens-before-relationship",
+      "gist": "写前先读并带回版本号，服务器据此覆盖已知旧值、保留并发兄弟值。",
+      "points": [
+        "单副本上每写一次递增键值版本号；客户端先读拿到所有兄弟值和最新版本号，合并后再携带该版本号写回。",
+        "服务器覆盖所有版本号不高于请求携带版本号的旧值，保留版本号更高的并发值作为兄弟值。",
+        "不带版本号的写入会被视为与所有操作并发，绝不覆盖任何旧值，确保零写入丢失。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "version-vectors",
+      "gist": "多副本同时接收写时需为每个副本维护独立计数构成版本向量，以区分覆盖与并发。",
+      "points": [
+        "单版本号在多副本下不够用，版本向量按“每个键 × 每个副本”记录版本号及见过的他副本版本。",
+        "如 Riak 2.0 的点状版本向量（因果上下文）一样，读时返回版本向量、写时原样带回即可安全跨副本读写。",
+        "版本向量与向量时钟有微妙区别：比较副本状态时应当使用版本向量。"
+      ],
+      "importance": 3
+    },
+    {
+      "id": "summary",
+      "gist": "单主胜在强一致，多主和无主胜在容灾与断网韧性，代价是弱一致与冲突。",
+      "points": [
+        "复制服务于高可用、离线运行、低延迟与读伸缩，但须直面节点故障、静默损坏和异步延迟。",
+        "单主胜在强一致与简洁，多主和无主胜在容灾与断网韧性，代价是一致性偏弱且必须解决冲突。",
+        "本章假设单机能装下全库副本，下一章分片将解决超大规模数据集的切分问题。"
+      ],
+      "importance": 3
+    }
+  ],
+  "concepts": [
+    {
+      "id": "replication",
+      "name": "复制",
+      "en": "Replication",
+      "aliases": ["数据复制"],
+      "def": "在通过网络连接的多台机器上各自保存一份相同数据的副本，以提升可用性、降低延迟并分担读请求。",
+      "detail": "如果数据永不变化，复制只需拷一次；真正难点在于在节点失效、网络延迟和并发下同步持续发生的写入变更。几乎所有分布式数据库都采用单主、多主或无主三种复制算法之一。",
+      "section": "sec_replication_leader",
+      "importance": 3,
+      "systems": ["PostgreSQL", "MySQL", "MongoDB", "Cassandra"]
+    },
+    {
+      "id": "leader",
+      "name": "领导者（主库）",
+      "en": "Leader",
+      "aliases": ["主库", "primary", "source"],
+      "def": "基于领导者的复制中唯一接受客户端写入请求，并把变更顺序发送给其他副本的节点。",
+      "detail": "客户端写入先落入领导者本地存储，再由领导者生成复制日志发给所有追随者。在分片数据库中，每个分片由且仅由一个节点担任领导者，多主架构则允许多个节点同时充当领导者。",
+      "section": "sec_replication_leader",
+      "importance": 3,
+      "systems": ["PostgreSQL", "MySQL", "MongoDB", "Kafka"]
+    },
+    {
+      "id": "follower",
+      "name": "追随者（从库）",
+      "en": "Follower",
+      "aliases": ["从库", "只读副本", "备库", "read replica", "secondary", "hot standby"],
+      "def": "不直接接受客户端写入、只负责按领导者顺序重放复制日志以更新本地副本的只读节点。",
+      "detail": "追随者可以分担只读查询来提高读吞吐量，并在领导者失效时通过故障切换接任新主库。同步追随者保证持有最新数据，异步追随者则可能因复制延迟返回陈旧结果。",
+      "section": "sec_replication_leader",
+      "importance": 3,
+      "systems": ["PostgreSQL", "MySQL", "MongoDB", "Oracle Data Guard"]
+    },
+    {
+      "id": "replication-log",
+      "name": "复制日志",
+      "en": "Replication Log",
+      "aliases": ["变更流", "change stream"],
+      "def": "领导者写入本地存储后发给追随者的有序数据变更记录流，确保所有副本按同序更新。",
+      "detail": "追随者按复制日志中的顺序应用变更即可得到一致副本，崩溃后也能从日志位点断线追赶。实践中有基于语句、物理 WAL 传输和逻辑（基于行）日志三种实现。",
+      "section": "sec_replication_implementation",
+      "importance": 3,
+      "systems": ["PostgreSQL", "MySQL", "Oracle"]
+    },
+    {
+      "id": "single-leader-replication",
+      "name": "单主复制",
+      "en": "Single-Leader Replication",
+      "aliases": ["单领导者复制", "基于领导者的复制", "主备复制", "主动/被动复制"],
+      "def": "所有写入必须发往唯一领导者，再由领导者把变更流分发给所有只读追随者的复制模式。",
+      "detail": "单主复制消除了多点并发写冲突，概念清晰且容易支持强一致性和可串行化事务。缺点是写吞吐和可用性受限于单一领导者，领导者挂掉必须经历故障切换。",
+      "section": "sec_replication_leader",
+      "importance": 3,
+      "systems": ["PostgreSQL", "MySQL", "MongoDB", "DynamoDB", "Kafka", "CockroachDB", "TiDB"]
+    },
+    {
+      "id": "synchronous-replication",
+      "name": "同步复制",
+      "en": "Synchronous Replication",
+      "aliases": [],
+      "def": "领导者必须等到追随者确认收到并落盘这次写入后，才向客户端返回成功的复制方式。",
+      "detail": "同步复制保证了追随者持有与领导者完全一致的最新数据，领导者突然宕机也不丢数据。代价是只要同步追随者崩溃或网络中断，领导者就必须阻塞全部写入，因此不可能所有副本全同步。",
+      "section": "sec_replication_sync_async",
+      "importance": 3,
+      "systems": ["PostgreSQL", "MySQL"]
+    },
+    {
+      "id": "asynchronous-replication",
+      "name": "异步复制",
+      "en": "Asynchronous Replication",
+      "aliases": [],
+      "def": "领导者把变更发往追随者后不等确认回复就立刻向客户端返回成功的复制方式。",
+      "detail": "即使所有追随者都严重落后或断网，异步复制的领导者仍能继续接受写入，适合跨地域部署和大量读副本场景。代价是追随者读会遇到复制延迟，且领导者不可恢复时未复制的已确认写入会丢失。",
+      "section": "sec_replication_sync_async",
+      "importance": 3,
+      "systems": ["PostgreSQL", "MySQL"]
+    },
+    {
+      "id": "semi-synchronous-replication",
+      "name": "半同步复制",
+      "en": "Semi-Synchronous Replication",
+      "aliases": [],
+      "def": "只将其中一个追随者设为同步复制、其余追随者全部设为异步复制的折中配置。",
+      "detail": "当那个同步追随者变慢或不可用时，系统把另一个异步追随者提升为同步。这样至少保证领导者加上一个追随者共两个节点存有最新数据，又不会因为任意节点宕机而停摆全库写入。",
+      "section": "sec_replication_sync_async",
+      "importance": 2,
+      "systems": ["PostgreSQL", "MySQL"]
+    },
+    {
+      "id": "zero-disk-architecture",
+      "name": "零磁盘架构",
+      "en": "Zero-Disk Architecture",
+      "aliases": ["ZDA"],
+      "def": "把所有数据直接持久化到云端对象存储，计算节点本地磁盘和内存仅用作缓存的架构。",
+      "detail": "节点本身不保存任何持久状态，故障替换与扩缩容大为简化，还能直接利用对象存储的多可用区持久性和条件写入能力。代价是必须把请求攒批以应对对象存储高延迟与 API 调用计费。",
+      "section": "sec_replication_new_replica",
+      "importance": 1,
+      "systems": ["WarpStream", "Confluent Freight", "Bufstream", "Redpanda Serverless", "Turbopuffer", "SlateDB"]
+    },
+    {
+      "id": "failover",
+      "name": "故障切换",
+      "en": "Failover",
+      "aliases": ["主备切换"],
+      "def": "领导者失效后，将一个追随者提升为新领导者并重配客户端与其余追随者的恢复过程。",
+      "detail": "自动切换通常包含超时检测失效、选出数据最新追随者、切换写路由并降级旧领导者三步。隐患在于异步复制会丢掉未复制写入、可能引发旧主与新主并存的脑裂，以及超时设置过短触发误切换。",
+      "section": "leader-failure-failover",
+      "importance": 3,
+      "systems": ["PostgreSQL", "MySQL", "CockroachDB", "TiDB", "etcd"]
+    },
+    {
+      "id": "split-brain",
+      "name": "脑裂",
+      "en": "Split Brain",
+      "aliases": [],
+      "def": "网络分区或故障切换异常时，集群中同时存在两个节点都以为自己是领导者并各自接受写入。",
+      "detail": "若没有冲突解决机制，双主并发写入极易造成数据丢失或损坏。防止脑裂需要用 STONITH 等栅栏机制强制隔离旧领导者，或使用带纪元号和法定人数的共识算法。",
+      "section": "leader-failure-failover",
+      "importance": 3,
+      "systems": []
+    },
+    {
+      "id": "statement-based-replication",
+      "name": "基于语句的复制",
+      "en": "Statement-Based Replication",
+      "aliases": [],
+      "def": "领导者记录自己执行过的每条写入语句（如 INSERT、UPDATE、DELETE）并原样发给追随者重放。",
+      "detail": "日志非常紧凑，但调用 NOW()、RAND() 等非确定性函数、依赖现有数据的并发更新或触发器副作用会导致副本分叉。MySQL 5.1 前使用它，遇非确定性则切回基于行；VoltDB 靠强制确定性事务使用它。",
+      "section": "statement-based-replication",
+      "importance": 2,
+      "systems": ["MySQL", "VoltDB"]
+    },
+    {
+      "id": "wal-shipping",
+      "name": "WAL 传输",
+      "en": "Write-Ahead Log Shipping",
+      "aliases": ["预写日志传输"],
+      "def": "直接把存储引擎写盘的物理预写日志通过网络发送给追随者以重建相同磁盘块副本。",
+      "detail": "B 树引擎的 WAL 已经包含恢复全部索引与堆所需的底层字节变更，无需额外构造日志。缺点是复制与特定版本存储格式紧耦合，主从不能混跑不同版本，导致大版本升级往往需要停机。",
+      "section": "write-ahead-log-wal-shipping",
+      "importance": 2,
+      "systems": ["PostgreSQL", "Oracle"]
+    },
+    {
+      "id": "logical-log-replication",
+      "name": "逻辑日志复制",
+      "en": "Logical Log Replication",
+      "aliases": ["基于行的日志复制"],
+      "def": "脱离存储引擎物理字节格式，以表行粒度记录每次插入、更新和删除列值的复制日志方式。",
+      "detail": "MySQL 在 WAL 之外单独维护 binlog，PostgreSQL 则将物理 WAL 解码成行级事件。因与内部存储解耦，主从可运行不同版本实现极少停机升级，也方便外部程序用 CDC 解析流向数仓或缓存。",
+      "section": "logical-row-based-log-replication",
+      "importance": 3,
+      "systems": ["MySQL", "PostgreSQL"]
+    },
+    {
+      "id": "read-scaling",
+      "name": "读伸缩",
+      "en": "Read Scaling",
+      "aliases": ["读写分离扩展"],
+      "def": "通过增加只读追随者并将只读查询分散到各副本，来提升系统总读吞吐量的扩展方式。",
+      "detail": "适合读多写少的在线服务，也能借由把副本放到更近地区降低读延迟。但实践中只适用于异步复制，因为副本一多还要求全同步的话，任意节点失联都会阻断写入；代价是读可能拿到过时数据。",
+      "section": "sec_replication_lag",
+      "importance": 2,
+      "systems": []
+    },
+    {
+      "id": "eventual-consistency",
+      "name": "最终一致性",
+      "en": "Eventual Consistency",
+      "aliases": [],
+      "def": "副本间允许暂时出现不一致，只要停止写入并等待一段时间，所有副本最终会收敛到同一状态。",
+      "detail": "这一术语由 Douglas Terry 等人提出、Werner Vogels 推广，不仅用于 NoSQL，异步主从关系库同样如此。“最终”不承诺具体延迟上限，正常时不到一秒，过载或断网时可能落后数分钟。",
+      "section": "sec_replication_lag",
+      "importance": 3,
+      "systems": ["Dynamo", "Cassandra", "Riak", "PostgreSQL", "MySQL"]
+    },
+    {
+      "id": "replication-lag",
+      "name": "复制延迟",
+      "en": "Replication Lag",
+      "aliases": ["主从延迟"],
+      "def": "写入在领导者完成到该变更真正反映到追随者本地状态之间经历的时间差。",
+      "detail": "正常运行时复制延迟可能只有零点几秒，系统过载、追随者恢复或网络抖动时可飙升至数分钟。延迟变大后会直接引发无法读到自己刚写的数据、时光倒流以及因果错乱三类用户可感知的异常。",
+      "section": "sec_replication_lag",
+      "importance": 3,
+      "systems": ["PostgreSQL", "MySQL"]
+    },
+    {
+      "id": "read-your-writes",
+      "name": "读己之写",
+      "en": "Read-Your-Writes",
+      "aliases": ["写后读一致性", "read-after-write consistency"],
+      "def": "保证用户提交写入后立即刷新或查看时，总能读到自己刚提交的最新结果，对他人更新不作保证。",
+      "detail": "常用实现包括自己可能改过的内容走领导者读、写后一段时间内走领导者，或由客户端携带最新逻辑/物理时间戳让副本等追平再读。跨设备场景还需集中存储更新元数据并同区路由。",
+      "section": "sec_replication_ryw",
+      "importance": 3,
+      "systems": []
+    },
+    {
+      "id": "monotonic-reads",
+      "name": "单调读",
+      "en": "Monotonic Reads",
+      "aliases": [],
+      "def": "保证同一用户按顺序执行多次读取时不会看到状态倒退，一旦读到较新数据就不会再读到更旧数据。",
+      "detail": "强度介于最终一致性与强一致性之间：仍允许读到旧值，但能避免用户先后命中低延迟副本与高延迟副本导致刚看到的评论凭空消失。常用实现是按用户 ID 哈希把用户固定路由到同一只读副本。",
+      "section": "sec_replication_monotonic_reads",
+      "importance": 3,
+      "systems": []
+    },
+    {
+      "id": "consistent-prefix-reads",
+      "name": "一致前缀读",
+      "en": "Consistent Prefix Reads",
+      "aliases": [],
+      "def": "保证如果一串写入按某个因果顺序发生，任何读取者看到的这些写入也严格保持同样的先后顺序。",
+      "detail": "即使不同分片之间独立异步复制，也不能让旁观者先读到回答、后读到提问。由于不少分布式数据库缺乏跨分片全局写序，通常需将因果相关写入放进同一分片或显式跟踪因果依赖。",
+      "section": "sec_replication_consistent_prefix",
+      "importance": 3,
+      "systems": []
+    },
+    {
+      "id": "multi-leader-replication",
+      "name": "多主复制",
+      "en": "Multi-Leader Replication",
+      "aliases": ["多领导者复制", "主动/主动复制", "双向复制"],
+      "def": "允许多个节点同时作为领导者接受写入，并彼此把变更同步给其他领导者和追随者的架构。",
+      "detail": "异步多主主要用在跨地域容灾降延迟和离线客户端场景，每个领导者同时也是其他领导者的追随者。代价是无法保证唯一性等全局约束，且必须处理并发写入冲突，内置多主的数据库也常有兼容陷阱。",
+      "section": "sec_replication_multi_leader",
+      "importance": 3,
+      "systems": ["MySQL", "Oracle", "SQL Server", "YugabyteDB", "Redis Enterprise", "pglogical"]
+    },
+    {
+      "id": "geo-replication",
+      "name": "跨地域复制",
+      "en": "Geo-Replication",
+      "aliases": ["地理分布式", "geo-distributed"],
+      "def": "在多个相隔较远的云地区部署数据库副本，以贴近全球用户降低访问延迟并扛住整个地区级停机。",
+      "detail": "跨地区网络不如同一地区内可用区之间可靠且延迟高。单主跨区每次写都要跨越广域网，多主则允许每个地区设本地领导者实现低延迟写入并抵御地区间断网，无主也可通过一致性级别支持多区操作。",
+      "section": "sec_replication_multi_dc",
+      "importance": 2,
+      "systems": ["MySQL", "YugabyteDB", "Cassandra", "ScyllaDB", "Riak"]
+    },
+    {
+      "id": "replication-topology",
+      "name": "复制拓扑",
+      "en": "Replication Topology",
+      "aliases": [],
+      "def": "多主复制中写入从一个领导者传播到其他节点所经过的通信路径结构。",
+      "detail": "超过两个领导者时常见全对全、环形和星形（树形）三种拓扑。环形与星形必须用节点 ID 路径标记防无限循环且怕单点断链，全对全容错更强却会因网络链路速度不同导致消息超车颠倒因果。",
+      "section": "sec_replication_topologies",
+      "importance": 2,
+      "systems": ["MySQL"]
+    },
+    {
+      "id": "sync-engine",
+      "name": "同步引擎",
+      "en": "Sync Engine",
+      "aliases": [],
+      "def": "让客户端在本地保存持久状态并直接读写，在后台异步与服务器及其他终端同步并合并冲突的软件库。",
+      "detail": "同步引擎反客为主，把网络延迟留在后台，换来 16 毫秒内渲染的本地响应速度、天然离线能力、声明式编程体验和实时协作更新。限制是客户端需放得下用户所需全部数据集。",
+      "section": "real-time-collaboration-offline-first-and-local-first-apps",
+      "importance": 2,
+      "systems": ["Google Firestore", "Realm", "Ditto", "PouchDB/CouchDB", "Automerge", "Yjs", "ShareDB"]
+    },
+    {
+      "id": "offline-first",
+      "name": "离线优先",
+      "en": "Offline-First",
+      "aliases": [],
+      "def": "把断网视为网络延迟变大的常态，保证应用在完全离线时仍能本地读写并在重连后同步的架构理念。",
+      "detail": "常见于移动应用和日历、笔记等客户端软件，本质上是多主复制向终端设备的延伸。借助同步引擎，应用无需单独维护脆弱的离线分支逻辑。",
+      "section": "real-time-collaboration-offline-first-and-local-first-apps",
+      "importance": 2,
+      "systems": ["PouchDB/CouchDB", "Automerge", "Yjs"]
+    },
+    {
+      "id": "local-first-software",
+      "name": "本地优先软件",
+      "en": "Local-First Software",
+      "aliases": [],
+      "def": "不仅支持离线优先和多人实时协作，还确保即使开发者关停所有云服务，应用和用户数据仍可持续使用的软件。",
+      "detail": "实现关键在于客户端拥有权威本地副本，并采用多服务商兼容的开放同步协议，避免用户数据被单一专有云锁死。Git 虽不支持实时协作，但可通过任意托管平台同步，属于早期典型代表。",
+      "section": "real-time-collaboration-offline-first-and-local-first-apps",
+      "importance": 2,
+      "systems": ["Git", "Automerge", "Yjs", "PouchDB/CouchDB"]
+    },
+    {
+      "id": "write-conflict",
+      "name": "写冲突",
+      "en": "Write Conflict",
+      "aliases": ["写入冲突"],
+      "def": "多主或无主复制中，不同节点在互不知情的情况下并发修改同一数据而产生互相矛盾的状态。",
+      "detail": "单主复制因所有写经过同一领导者不会有写冲突，而多主与无主复制必然面对冲突。既可能是同一字段的直接覆盖，也可能是不同领导者上同时预订同一间会议室的隐性约束冲突。",
+      "section": "sec_replication_write_conflicts",
+      "importance": 3,
+      "systems": ["CouchDB", "Riak", "Cassandra", "ScyllaDB"]
+    },
+    {
+      "id": "concurrency",
+      "name": "并发",
+      "en": "Concurrency",
+      "aliases": ["并发写入"],
+      "def": "两项操作在执行时彼此都不知道对方的存在，双方之间不存在因果依赖关系。",
+      "detail": "并发不取决于两件事在物理时间上是否重叠，哪怕发生在离线数小时之后，只要一方在另一方生效的知情链之外发起，它们就是并发的。数据库需据此判定是覆盖旧值还是视为冲突。",
+      "section": "sec_replication_happens_before",
+      "importance": 3,
+      "systems": []
+    },
+    {
+      "id": "conflict-avoidance",
+      "name": "冲突避免",
+      "en": "Conflict Avoidance",
+      "aliases": [],
+      "def": "通过路由约束让同一条记录的所有写入始终落到同一个指定领导者，从而在源头消除冲突的策略。",
+      "detail": "例如跨地区系统让每位用户固定读写离自己最近的主地区，单用户视角退化为单主。但离线客户端做不到这一点，且一旦因地区宕机或用户迁移切换了指定领导者，切换瞬间的写入仍会冲突。",
+      "section": "conflict-avoidance",
+      "importance": 2,
+      "systems": []
+    },
+    {
+      "id": "last-write-wins",
+      "name": "最后写入胜出 LWW",
+      "en": "Last Write Wins",
+      "aliases": ["最后写入者胜", "LWW"],
+      "def": "为每次写入附加时间戳，遇到并发冲突时保留时间戳最大的值并静默丢弃其余写入的策略。",
+      "detail": "因为并发写入本来没有真实先后，LWW 实质是随机选一个胜者，虽能让各副本收敛却会丢失已向客户端确认成功的更新。它还对实时时钟偏差极其敏感，快钟节点的写入会压制后续真实更新，通常更宜配合逻辑时钟或用于只插不改的 UUID 键。",
+      "section": "sec_replication_lww",
+      "importance": 3,
+      "systems": ["Cassandra", "ScyllaDB"]
+    },
+    {
+      "id": "siblings",
+      "name": "兄弟值",
+      "en": "Siblings",
+      "aliases": ["并发多版本值"],
+      "def": "数据库遇到并发写冲突时不丢弃任何写入，而是把同一个键对应的多个并发值一并保存下来。",
+      "detail": "下次读取该键时，数据库把所有未消解的兄弟值一同返回给应用或用户合并，然后再将合并结果带回版本上下文写回覆盖。若采用按并集这类幼稚合并规则（如早期亚马逊购物车），删掉的元素会再次复活。",
+      "section": "manual-conflict-resolution",
+      "importance": 2,
+      "systems": ["CouchDB", "Riak"]
+    },
+    {
+      "id": "conflict-resolution",
+      "name": "冲突解决",
+      "en": "Conflict Resolution",
+      "aliases": ["自动冲突解决"],
+      "def": "在检测到并发写入后，通过人工干预或特定数据结构算法把多个分叉值消解并收敛到一致状态的过程。",
+      "detail": "自动冲突解决要求无论写入以什么顺序抵达各副本，处理完相同写入集合后都能收敛到相同结果。针对文本、有序或无序集合（记录删除历史）、增减计数器和键值映射各有专用合并策略。",
+      "section": "automatic-conflict-resolution",
+      "importance": 3,
+      "systems": ["CouchDB", "Riak", "Automerge", "Yjs", "Google Docs"]
+    },
+    {
+      "id": "crdt",
+      "name": "CRDT 无冲突复制数据类型",
+      "en": "Conflict-Free Replicated Datatype",
+      "aliases": ["CRDT"],
+      "def": "无需中心协调，让各副本对同一组并发更新按任意顺序自动合并都能收敛到一致状态的数据结构。",
+      "detail": "以文本和列表为例，大多数 CRDT 为每个元素分配唯一不可变 ID 并附带前驱元素 ID，同位置并发插入按 ID 排序，无需像 OT 那样改写索引。广泛用于分布式数据库和本地优先同步引擎。",
+      "section": "sec_replication_crdts",
+      "importance": 3,
+      "systems": ["Redis Enterprise", "Riak", "Azure Cosmos DB", "Automerge", "Yjs"]
+    },
+    {
+      "id": "operational-transformation",
+      "name": "操作变换 OT",
+      "en": "Operational Transformation",
+      "aliases": ["OT"],
+      "def": "通过根据并发操作修改插入或删除位置的索引偏移量，使文本等有序数据在各副本合并一致的算法。",
+      "detail": "因为其他用户较早位置的插入会挤占后续字符的下标，OT 必须变换接收到的操作索引（如把索引 3 改为 4）再应用。相比 CRDT，OT 是 Google Docs、ShareDB 等实时协同文本编辑的常用基础。",
+      "section": "sec_replication_crdts",
+      "importance": 3,
+      "systems": ["Google Docs", "ShareDB"]
+    },
+    {
+      "id": "leaderless-replication",
+      "name": "无主复制",
+      "en": "Leaderless Replication",
+      "aliases": ["无领导者复制", "Dynamo 风格数据库"],
+      "def": "彻底取消领导者角色，允许客户端或协调者直接向多个副本并行发送读写请求的复制架构。",
+      "detail": "2007 年亚马逊 Dynamo 论文带动了这一模型的复兴。无主复制没有故障切换过程，对慢节点和灰色失效更有韧性，但协调者不规定全局写入顺序，因此需靠读写仲裁、读修复、反熵和版本向量来维持收敛。",
+      "section": "sec_replication_leaderless",
+      "importance": 3,
+      "systems": ["Dynamo", "Riak", "Cassandra", "ScyllaDB"]
+    },
+    {
+      "id": "read-repair",
+      "name": "读修复",
+      "en": "Read Repair",
+      "aliases": [],
+      "def": "客户端并行读取多个副本发现其中某个副本返回版本号较旧的值时，顺手把最新值写回该副本。",
+      "detail": "读修复不需要额外后台守护进程就能顺便修复落后的副本，对频繁被读取的数据十分有效；但对写入后极少被读到的冷数据起不到作用，必须配合提示移交和反熵。",
+      "section": "sec_replication_read_repair",
+      "importance": 2,
+      "systems": ["Riak", "Cassandra", "ScyllaDB"]
+    },
+    {
+      "id": "hinted-handoff",
+      "name": "提示移交",
+      "en": "Hinted Handoff",
+      "aliases": [],
+      "def": "无主复制中目标副本不可用时，由其他在线副本代为保存带提示的写入并在其恢复后转交过去。",
+      "detail": "提示移交补足了读修复顾及不到的冷数据场景，也常用作无主集群健康的监控参考。但不可用节点恢复瞬间集中发回大量积压提示，可能给本来就吃紧的节点带来额外的恢复负载。",
+      "section": "sec_replication_read_repair",
+      "importance": 2,
+      "systems": ["Dynamo", "Riak", "Cassandra", "ScyllaDB"]
+    },
+    {
+      "id": "anti-entropy",
+      "name": "反熵",
+      "en": "Anti-Entropy",
+      "aliases": ["反熵过程"],
+      "def": "无主数据库中定期在后台巡检比对不同副本之间的数据差异，并将缺失数据拷过去补齐的进程。",
+      "detail": "与单主复制按顺序重放复制日志不同，反熵不保留特定写入顺序，从数据写入到通过反熵传播给全副本往往存在显著延迟，但它是保证长期全量副本最终完整兜底的手段。",
+      "section": "sec_replication_read_repair",
+      "importance": 2,
+      "systems": ["Dynamo", "Riak", "Cassandra", "ScyllaDB"]
+    },
+    {
+      "id": "quorum",
+      "name": "法定人数",
+      "en": "Quorum",
+      "aliases": ["读写仲裁"],
+      "def": "一次读写操作必须获得成功响应的最低副本票数，无主复制中常用 w + r > n 保证读写集合相交。",
+      "detail": "n 个副本下，每次写需 w 个节点确认、每次读查 r 个节点；w + r > n 使读取集合里至少包含一个存有最新写入的节点。但仲裁未必是多数，且即便满足该条件仍有多重边缘场景会破坏强一致。",
+      "section": "sec_replication_quorum_condition",
+      "importance": 3,
+      "systems": ["Dynamo", "Riak", "Cassandra", "ScyllaDB"]
+    },
+    {
+      "id": "sloppy-quorum",
+      "name": "宽松仲裁",
+      "en": "Sloppy Quorum",
+      "aliases": ["宽松法定人数", "ANY 一致性级别"],
+      "def": "网络分区导致无法连上某个键通常所属的 n 个主归属副本时，允许把写入暂存到其他可达节点以保可用性。",
+      "detail": "在 Riak 和 Dynamo 中叫宽松仲裁，Cassandra 和 ScyllaDB 称为一致性级别 ANY。它能让写入在严重断网时仍不失败，但直到网络恢复并通过提示移交归位前，常规仲裁读根本看不到这笔写入。",
+      "section": "sec_replication_leaderless_perf",
+      "importance": 2,
+      "systems": ["Dynamo", "Riak", "Cassandra", "ScyllaDB"]
+    },
+    {
+      "id": "request-hedging",
+      "name": "请求对冲",
+      "en": "Request Hedging",
+      "aliases": [],
+      "def": "并行向多个副本发出同一请求，只需等待最快的少数响应到达即采用结果以压低尾部延迟的做法。",
+      "detail": "无主复制读写本身并发发给全部 n 个副本、达到 r 或 w 个响应即结束，天然利用了请求对冲。因为它不区分正常和故障路径，面对个别节点降级响应慢的灰色失效尤为有效。",
+      "section": "sec_replication_leaderless_perf",
+      "importance": 2,
+      "systems": ["Dynamo", "Riak", "Cassandra", "ScyllaDB"]
+    },
+    {
+      "id": "happens-before",
+      "name": "先发生关系",
+      "en": "Happens-Before",
+      "aliases": [],
+      "def": "若操作 B 知晓、依赖或建立在操作 A 的结果之上，则称 A 先发生于 B 的因果偏序关系。",
+      "detail": "任意两次操作要么存在先发生关系（后者因果依赖并应覆盖前者），要么双方互不知晓即为并发（构成冲突）。它是脱离不可靠物理时钟、精准界定因果与并发的理论基石。",
+      "section": "sec_replication_happens_before",
+      "importance": 3,
+      "systems": []
+    },
+    {
+      "id": "version-vector",
+      "name": "版本向量",
+      "en": "Version Vector",
+      "aliases": ["点状版本向量", "因果上下文"],
+      "def": "为每个键在每个副本上分别维护一个版本号，合起来用来在多副本并发写入中判定覆盖或冲突的向量。",
+      "detail": "读数据时副本把版本向量（Riak 称因果上下文）交给客户端，客户端写回时必须携带它，从而安全实现从一个副本读再写往另一个副本。对比副本状态时需用版本向量而非定义略有不同的向量时钟。",
+      "section": "version-vectors",
+      "importance": 3,
+      "systems": ["Riak"]
+    }
+  ],
+  "relations": [
+    { "from": "single-leader-replication", "to": "replication", "type": "is-a", "label": "以唯一领导者排序变更的复制架构" },
+    { "from": "multi-leader-replication", "to": "replication", "type": "is-a", "label": "允许多个节点同时接收写入的复制架构" },
+    { "from": "leaderless-replication", "to": "replication", "type": "is-a", "label": "客户端直连多副本并行读写的复制架构" },
+    { "from": "single-leader-replication", "to": "multi-leader-replication", "type": "contrasts", "label": "单一全局写入口对比多入口低延迟写入" },
+    { "from": "single-leader-replication", "to": "leaderless-replication", "type": "contrasts", "label": "主库排序与切换对比无主并行对冲与仲裁" },
+    { "from": "multi-leader-replication", "to": "leaderless-replication", "type": "contrasts", "label": "本地领导者异步互传对比客户端并行写多节点" },
+    { "from": "leader", "to": "single-leader-replication", "type": "part-of", "label": "负责接收全部写入并生成顺序变更流" },
+    { "from": "follower", "to": "single-leader-replication", "type": "part-of", "label": "按主库顺序应用变更并分担只读查询" },
+    { "from": "replication-log", "to": "single-leader-replication", "type": "part-of", "label": "承载领导者发往追随者的有序写入流" },
+    { "from": "synchronous-replication", "to": "asynchronous-replication", "type": "contrasts", "label": "等从库确认保不丢对比不等确认保可写" },
+    { "from": "semi-synchronous-replication", "to": "synchronous-replication", "type": "contrasts", "label": "仅设一个同步从库避免全体同步被单点拖垮" },
+    { "from": "statement-based-replication", "to": "replication-log", "type": "implements", "label": "直接转发原始写 SQL 语句但怕非确定性" },
+    { "from": "wal-shipping", "to": "replication-log", "type": "implements", "label": "复用存储引擎物理预写日志传给追随者" },
+    { "from": "wal-shipping", "to": "write-ahead-log", "type": "uses", "label": "直接传输 B 树磁盘块字节级别的 WAL 记录" },
+    { "from": "logical-log-replication", "to": "replication-log", "type": "implements", "label": "按行粒度解耦存储引擎的逻辑变更流" },
+    { "from": "logical-log-replication", "to": "change-data-capture", "type": "enables", "label": "行级逻辑格式便于外部系统实时抽取变更" },
+    { "from": "zero-disk-architecture", "to": "object-storage", "type": "uses", "label": "全量数据直接持久化到对象存储只用本地做缓存" },
+    { "from": "object-storage", "to": "compare-and-set", "type": "uses", "label": "借助条件写入原语实现选主和轻量事务" },
+    { "from": "failover", "to": "leader", "type": "solves", "label": "在主库挂掉时选出并切换至新领导者" },
+    { "from": "failover", "to": "timeout", "type": "uses", "label": "靠心跳超时检测主库失联状态" },
+    { "from": "failover", "to": "consensus", "type": "uses", "label": "靠多数投票就新领导者人选达成一致" },
+    { "from": "failover", "to": "split-brain", "type": "causes", "label": "旧主未彻底退位与新主并存会引发脑裂" },
+    { "from": "asynchronous-replication", "to": "read-scaling", "type": "enables", "label": "增加只读从库分担读压而不致阻塞写入" },
+    { "from": "asynchronous-replication", "to": "replication-lag", "type": "causes", "label": "主库不等从库确认导致从库进度落后" },
+    { "from": "replication-lag", "to": "eventual-consistency", "type": "causes", "label": "从库暂时滞后但停止写入后终究会追平" },
+    { "from": "read-your-writes", "to": "replication-lag", "type": "solves", "label": "防止用户刚提交写入却从滞后从库读不到" },
+    { "from": "monotonic-reads", "to": "replication-lag", "type": "solves", "label": "防止先后命中新旧从库看到状态时光倒流" },
+    { "from": "consistent-prefix-reads", "to": "replication-lag", "type": "solves", "label": "防止各分片延迟不同导致因果顺序颠倒" },
+    { "from": "eventual-consistency", "to": "linearizability", "type": "contrasts", "label": "弱保证只承诺终究一致对比强单副本语义" },
+    { "from": "multi-leader-replication", "to": "geo-replication", "type": "enables", "label": "各地域自设主库承接本地写再异步跨区同步" },
+    { "from": "replication-topology", "to": "multi-leader-replication", "type": "part-of", "label": "决定多个主库间变更转发的路径与容错" },
+    { "from": "sync-engine", "to": "multi-leader-replication", "type": "uses", "label": "每台客户端持可写副本异步同步等同极端多主" },
+    { "from": "sync-engine", "to": "offline-first", "type": "enables", "label": "把网络断联变成高延迟让应用天然支持离线" },
+    { "from": "local-first-software", "to": "offline-first", "type": "is-a", "label": "在离线优先基础上进一步不依赖单一云服务商" },
+    { "from": "multi-leader-replication", "to": "write-conflict", "type": "causes", "label": "各主库独立收写后异步汇总极易撞出冲突" },
+    { "from": "leaderless-replication", "to": "write-conflict", "type": "causes", "label": "不同副本收到并发写入的顺序可能不一致" },
+    { "from": "concurrency", "to": "write-conflict", "type": "causes", "label": "互不知情的并行修改形成必须消解的冲突" },
+    { "from": "conflict-avoidance", "to": "write-conflict", "type": "solves", "label": "固定路由同一领导者写以从源头避免撞车" },
+    { "from": "last-write-wins", "to": "write-conflict", "type": "solves", "label": "按最大时间戳强行覆盖达成收敛但会丢写入" },
+    { "from": "clock-skew", "to": "last-write-wins", "type": "causes", "label": "节点物理时钟偏差会错丢真实更晚的写入" },
+    { "from": "logical-clock", "to": "last-write-wins", "type": "solves", "label": "替代物理时钟消除时钟快慢引发的误覆盖" },
+    { "from": "siblings", "to": "conflict-resolution", "type": "part-of", "label": "暂存并发多值交由应用或算法随后合并消解" },
+    { "from": "conflict-resolution", "to": "write-conflict", "type": "solves", "label": "以无损合并规则将并发分叉收敛到一致状态" },
+    { "from": "crdt", "to": "conflict-resolution", "type": "implements", "label": "靠不变元素 ID 与可交换结构自动无损合并" },
+    { "from": "operational-transformation", "to": "conflict-resolution", "type": "implements", "label": "靠变换并发操作位置索引合并协同编辑" },
+    { "from": "crdt", "to": "operational-transformation", "type": "contrasts", "label": "不可变 ID 免变换对比动态改写下标索引" },
+    { "from": "leaderless-replication", "to": "quorum", "type": "uses", "label": "用 w + r > n 尽量保证读取集合覆盖最新写入" },
+    { "from": "sloppy-quorum", "to": "quorum", "type": "contrasts", "label": "断网时借非归属可达节点收写保可用但读不到" },
+    { "from": "read-repair", "to": "leaderless-replication", "type": "part-of", "label": "读多副本时发现旧版本顺手写回修复" },
+    { "from": "hinted-handoff", "to": "leaderless-replication", "type": "part-of", "label": "替宕机节点暂存提示待恢复后补发" },
+    { "from": "anti-entropy", "to": "leaderless-replication", "type": "part-of", "label": "后台定期巡检全库差异并异步补齐缺失" },
+    { "from": "request-hedging", "to": "tail-latency", "type": "solves", "label": "只等最快的法定响应大幅削减长尾延迟" },
+    { "from": "request-hedging", "to": "gray-failure", "type": "solves", "label": "并行请求直接绕过性能降级的慢节点" },
+    { "from": "happens-before", "to": "causality", "type": "related", "label": "用知晓与依赖关系在形式上刻画因果顺序" },
+    { "from": "version-vector", "to": "happens-before", "type": "implements", "label": "用逐副本版本计数向量在多副本间追踪因果" },
+    { "from": "version-vector", "to": "write-conflict", "type": "solves", "label": "精准区分应覆盖的旧版本与需并存的并发冲突" }
+  ],
+  "comparisons": [
+    {
+      "title": "三种数据复制架构对比：单主 vs 多主 vs 无主",
+      "section": "summary",
+      "headers": ["维度", "单主复制", "多主复制", "无主复制（Dynamo 风格）"],
+      "rows": [
+        ["写入口", "唯一领导者接收全部写入", "多个领导者均可本地接收写入", "客户端或协调者并行发往多个副本"],
+        ["全局写入顺序", "领导者决定顺序，追随者同序重放", "无全局顺序，领导者间异步互传", "无全局顺序，不同节点收包顺序可不同"],
+        ["写冲突", "无写冲突", "有并发写冲突，必须规避或合并", "有并发写冲突，靠版本号/LWW/CRDT 消解"],
+        ["故障与可用性", "主库挂了需故障切换，期间写中断", "单区或网络断联不影响他区继续写", "无故障切换，靠请求对冲与宽松仲裁扛故障"],
+        ["一致性强弱", "支持强一致读与可串行化事务", "一致性弱，难以保障唯一性等约束", "主要面向最终一致，w + r > n 仍有边缘漏洞"],
+        ["典型系统", "PostgreSQL, MySQL, MongoDB, DynamoDB, Kafka", "MySQL/Postgres 多主插件, YugabyteDB, Automerge, CouchDB", "Amazon Dynamo 论文, Riak, Cassandra, ScyllaDB"]
+      ],
+      "note": "需要严格约束和简单编程模型时优先单主；必须支持多区低延迟写入、离线编辑或极端抗断网时再选多主或无主。"
+    },
+    {
+      "title": "跨地域部署中的单主与多主对比",
+      "section": "sec_replication_multi_dc",
+      "headers": ["维度", "单主跨地域复制", "多主跨地域复制"],
+      "rows": [
+        ["写延迟与性能", "每次写入必须跨越互联网送到主库所在区，延迟高", "写入在本地区就地完成再异步外发，跨区延迟对用户透明"],
+        ["容忍地区级停机", "主库所在地区不可用时需触发跨区故障切换", "各地区独立继续写入，恢复后再互相追平"],
+        ["容忍地区间断网", "对跨区专线抖动和中断极其敏感，容易写失败", "地区间断网时各自照常写入，链路恢复后同步"],
+        ["一致性与全局约束", "能支持强一致读及可串行化事务", "弱一致，无法跨区保证余额非负或用户名唯一"]
+      ]
+    },
+    {
+      "title": "单主复制日志的三种实现方式",
+      "section": "sec_replication_implementation",
+      "headers": ["实现方式", "日志记录内容", "与存储引擎耦合度", "主要问题与局限", "零停机升级与外部集成"],
+      "rows": [
+        ["基于语句的复制", "原始 SQL 语句（INSERT/UPDATE/DELETE）", "低", "NOW()/RAND() 等非确定性函数、自增列顺序与副作用易分叉", "日志最紧凑，但实践中非确定性难保证"],
+        ["WAL 传输", "磁盘块字节级的物理日志", "极高（绑定物理格式）", "跨版本磁盘格式不同时主从无法混跑不同软件版本", "升级常需停机；外部程序极难解析（PostgreSQL, Oracle）"],
+        ["逻辑（基于行）日志", "表行级别的插入/删除/更新列值", "解耦", "修改大批量行时比单条语句日志体积更大", "容易跨版本兼容支持滚动升级，天然便于 CDC 解析（MySQL binlog）"]
+      ]
+    },
+    {
+      "title": "复制延迟下的弱一致性保证对比",
+      "section": "sec_replication_consistent_prefix",
+      "headers": ["保证级别", "核心承诺", "防住的异常", "常用工程做法"],
+      "rows": [
+        ["最终一致性", "停止写入后各副本终究会一致，不限时间", "无（停写后长期不收敛除外）", "普通异步从库或反熵"],
+        ["读己之写", "用户刷新总能看到自己刚提交的更新", "刚提交保存的数据“莫名消失”", "自有资料走主库、写后时间窗走主库、带时间戳读"],
+        ["单调读", "同一用户连续读不会从新状态退回旧状态", "刷新页面评论先出现又消失（时光倒流）", "按用户 ID 哈希固定路由到同一只读副本"],
+        ["一致前缀读", "按序写入的一串数据在读取时因果顺序不错乱", "多片延迟不同导致先看到回答、后看到提问", "因果写入落同一分片，或用版本向量显式追踪因果"]
+      ],
+      "note": "这三种保证互不替代（如单调读不保证读己之写），且均弱于线性一致性。"
+    },
+    {
+      "title": "多副本写入冲突解决策略对比",
+      "section": "sec_replication_crdts",
+      "headers": ["策略", "核心机制", "是否丢失并发写入", "工程代价与适用范围"],
+      "rows": [
+        ["冲突避免", "固定把同一记录的所有写发往同一指定领导者", "否（正常情况下不冲突）", "离线客户端不可用；切主或用户迁区期间仍可能冲突"],
+        ["最后写入者胜（LWW）", "比对时间戳取最大者，覆盖其余", "是（静默丢弃其他已确认写）", "实现极简，受时钟偏差干扰；只适合只插不改的 UUID 键"],
+        ["手动保留兄弟值", "将并发多值全部存下，读取时一并返回合并", "否（但幼稚并集会让删除复活）", "接口从单值变数组，加重界面和用户心智负担，节点并行解冲突再生新冲突"],
+        ["自动合并（OT / CRDT）", "OT 变换操作下标；CRDT 靠不可变 ID 自动收敛", "否（集合靠删除记录防复活）", "能保留各自更新意图，但有列表数量上限等全局约束时仍难兼顾"]
+      ]
+    }
+  ],
+  "pitfalls": [
+    {
+      "myth": "只有 Dynamo、Cassandra 这类 NoSQL 才是最终一致，传统关系数据库不会有复制延迟问题。",
+      "truth": "只要关系数据库采用异步主从复制把读分摊给追随者，追随者就同样处于最终一致状态，复制延迟一上来照样会触发读不到自己刚写的数据或时光倒流。",
+      "section": "sec_replication_lag"
+    },
+    {
+      "myth": "在单主复制中已经向客户端确认成功的写入，经过故障切换后一定还在新领导者上。",
+      "truth": "如果是异步复制，旧领导者挂掉前还没来得及发出去的已确认写入在新主上并不存在，切主时最常见做法是直接丢弃它们；若外部系统（如 Redis）已引用了旧主生成的自增主键，还会像 GitHub 事故那样发生主键重用与数据泄露。",
+      "section": "leader-failure-failover"
+    },
+    {
+      "myth": "“最后写入者胜（LWW）”保留的是客观上最后一次更新，只要用了就不会丢数据。",
+      "truth": "并发写入之间根本没有客观先后，LWW 本质上是随机选一个胜者，把其他已经在各自节点成功处理的写入静默丢掉。如果时间戳取自物理时钟，时钟快一点的节点还会直接压制后来才发生的真实更新。",
+      "section": "sec_replication_lww"
+    },
+    {
+      "myth": "遇到购物车、待办列表等集合的并发修改冲突时，把所有兄弟值取并集最省事也不会出错。",
+      "truth": "普通并集保留了所有出现过的元素，却记不住删除操作。一台设备删了 Book、另一台删了 DVD，按并集合并后两件删掉的商品会双双复活，必须靠记录删除历史（墓碑）来合并。",
+      "section": "manual-conflict-resolution"
+    },
+    {
+      "myth": "AWS 的 DynamoDB 名字来自亚马逊 2007 年的 Dynamo 论文，所以它也是无主复制数据库。",
+      "truth": "原版 Dynamo 仅停留在亚马逊内部与论文中，真正开源复刻它的是 Riak、Cassandra 和 ScyllaDB；云服务 DynamoDB 架构完全不同，采用的是基于 Multi-Paxos 共识的单主复制。",
+      "section": "sec_replication_leaderless"
+    },
+    {
+      "myth": "无主复制只要配好 w + r > n，就能像强一致数据库那样绝不读到旧值或失败写。",
+      "truth": "哪怕满足 w + r > n，仍有多个边缘漏洞：存新值的节点故障后若从旧副本恢复，有效副本数会跌破 w；分片再平衡期间节点视图不齐会使读写集合不相交；未凑够 w 个确认而报错失败的写入也不会在已成功节点上回滚，后续读依然可能读到这次“失败”的写入。",
+      "section": "sec_replication_quorum_limitations"
+    },
+    {
+      "myth": "只有物理时间上同一瞬间发生的操作才算并发写入，隔了几个小时写入就不算并发。",
+      "truth": "分布式系统里定义并发不看物理时钟或光速传播窗口，只看因果知晓：只要两项操作在执行时彼此都不知道对方已经发生（例如客户端各自离线半天再同步），它们就是并发写入。",
+      "section": "sec_replication_happens_before"
+    }
+  ],
+  "quiz": [
+    {
+      "q": "某金融系统采用单主复制，一主多从。为了既保证主库突然断电后至少有一份完整备份不丢数据，又不至于因为任意一台从库重启维护而卡死全部写入，最合理的配置是哪种？",
+      "options": [
+        "使用半同步配置：指定一个追随者同步复制（失联时自动替补另一个），其余追随者异步复制",
+        "把全部追随者都设为同步复制",
+        "把全部追随者都设为异步复制，并缩短心跳超时到 1 秒",
+        "改为全对全拓扑的异步多主复制"
+      ],
+      "answer": 0,
+      "explain": "全同步配置下只要任意一个追随者宕机或网络中断，整个数据库写入就会被无限阻塞；全异步则在主库突然失效时可能丢失刚向客户端确认的写入。半同步保证了主库加一个同步从库至少两份最新副本，兼顾持久与可用。",
+      "section": "sec_replication_sync_async"
+    },
+    {
+      "q": "团队要将线上单主数据库升级到大版本，新版本改变了 B 树底层的磁盘页存储格式。为了让升级过程对业务尽量零停机（先升级追随者再故障切换），复制日志应采用哪种实现？",
+      "options": [
+        "基于 WAL 的物理日志传输",
+        "直接用 cp/rsync 拷贝主库数据目录文件",
+        "逻辑（基于行）日志复制",
+        "只使用基于语句的复制并启用 RAND() 函数"
+      ],
+      "answer": 2,
+      "explain": "WAL 传输紧密耦合存储引擎的磁盘块与字节格式，新旧版本格式不一致时主从不能混跑不同版本；逻辑日志以行级增删改记录变更，与物理存储解耦、向后兼容，可先升从库再切主实现极少停机升级。调用 RAND() 的基于语句复制会因非确定性导致副本数据分叉。",
+      "section": "logical-row-based-log-replication"
+    },
+    {
+      "q": "某异步单主集群在发生主库意外宕机后完成自动故障切换。随后发现几分钟前刚创建的一批订单在 MySQL 新主库里消失了，更严重的是下游 Redis 缓存把刚新生成的相同自增订单 ID 串给了另一位用户的敏感资料。这一事故的根因是什么？",
+      "options": [
+        "新主库与旧主库发生了持久的脑裂，同时在写",
+        "客户端使用了单调读固定路由，一直连在旧主库上",
+        "逻辑日志里的 DELETE 语句漏传了主键",
+        "旧主库未及同步给异步追随者的写入在切主后被丢弃，导致自增主键计数器回退并重用"
+      ],
+      "answer": 3,
+      "explain": "这正是正文提到的 GitHub 真实事故模式：异步追随者晋升新主时缺少旧主尚未同步的最后几笔写入，因此自增主键计数器落后于外部 Redis 已记录的分配进度，新主随后分配出重名主键导致跨系统数据错配。",
+      "section": "leader-failure-failover"
+    },
+    {
+      "q": "某社交产品用户反馈：自己用手机刚把昵称改好并刷新看到成功，立刻切到家里电脑浏览器打开个人主页，显示的却还是旧昵称。如何才能提供跨设备的“读己之写”保证？",
+      "options": [
+        "仅靠电脑浏览器在本地 localStorage 记录上次更新时间戳",
+        "只把每台设备的只读请求按设备 ID 哈希固定路由到某个从库",
+        "集中保存用户最近更新元数据，并把该用户所有设备的必经请求路由到同一主库所在地区",
+        "把跨地区从库改成环形多主拓扑"
+      ],
+      "answer": 2,
+      "explain": "跨设备读己之写面临两个难点：手机的写入时间戳电脑不知道，必须集中存放该元数据；电脑宽带与手机蜂窝可能连向不同云地区，凡需主库或严格同步跟进的请求必须能路由到同一地区。按设备固定从库只能实现单设备单调读。",
+      "section": "sec_replication_ryw"
+    },
+    {
+      "q": "用户刷新社区帖子页时，第一次看到了好友 10 秒前发的新评论；紧接着手滑再刷新一次，那条刚看到的评论突然消失了。这是哪种复制延迟异常，最简明的修复策略是什么？",
+      "options": [
+        "违反了单调读；应按用户 ID 哈希将同一用户的查询固定路由到同一个只读副本",
+        "违反了读己之写；应禁止用户自己刷新帖子页",
+        "违反了一致前缀读；应给评论表启用 LWW 时间戳",
+        "发生了脑裂；应立即使用 STONITH 关闭一个追随者"
+      ],
+      "answer": 0,
+      "explain": "同一用户先后读到延迟小与延迟大的不同追随者，看到了“时间倒流”（评论先出现后消失），这违反了单调读保证。常见解法是用用户 ID 哈希把同一个用户的读请求固定路由到同一个只读副本（故障再重路由）。",
+      "section": "sec_replication_monotonic_reads"
+    },
+    {
+      "q": "跨地域部署的异步多主数据库，如果选用“全对全”拓扑来避免环形和星形的单点断链问题，还潜藏着哪类容易被忽视的缺陷？",
+      "options": [
+        "全对全拓扑下必须由单一根节点转发消息，跨区延迟翻倍",
+        "变更消息在节点间无限转发死循环，即使带节点 ID 也解不了",
+        "各条跨区链路速度差异可能导致“更新”消息超过前面的“插入”消息先抵达第三个主库",
+        "无法为每个地区内部配置常规的只读追随者"
+      ],
+      "answer": 2,
+      "explain": "全对全拓扑中各条跨区链路延迟和拥塞不同，客户端 A 在主库 1 插入行后客户端 B 在主库 3 更新该行，主库 2 可能先收到 B 的更新再收到 A 的插入，违背因果顺序。仅打物理时间戳不够，需依赖版本向量等机制排序。",
+      "section": "problems-with-different-topologies"
+    },
+    {
+      "q": "实时协同工具 Figma、Google Docs 即使在只支持在线使用、不允许离线编辑的版本里，为什么在架构上仍被归类为多主复制系统？",
+      "options": [
+        "因为它们底层都使用了 Cassandra 风格的宽松仲裁",
+        "因为每个打开共享文档的浏览器标签页都是本地副本，不等服务器响应就直接应用用户输入并异步同步给协作者",
+        "因为它们把全量电商目录都提前同步到了浏览器本地磁盘",
+        "因为浏览器之间全部采用同步两阶段锁防止修改同一字段"
+      ],
+      "answer": 1,
+      "explain": "只要多个副本可以在不等待中心服务器确认的情况下各自独立接收局部写入、随后异步同步并解决冲突，它就是多主复制系统。实时协作正是利用本地立即响应（如 16 ms 一帧）再后台同步来实现流畅手感。",
+      "section": "real-time-collaboration-offline-first-and-local-first-apps"
+    },
+    {
+      "q": "两个海外分部的主库配置了基于实时物理时钟时间戳的 LWW（最后写入者胜）解决并发冲突。某天 B 机房的 NTP 异常导致其系统时钟比 A 机房快了 5 秒。接下来 A 机房用户在时间上更晚修改同一条记录，结果会怎样？",
+      "options": [
+        "A 机房较晚发生的真实更新因为时间戳反而更小，会被静默丢弃忽略",
+        "数据库会自动报错并要求人工合并兄弟值",
+        "两边的修改都会以数组形式保留在字段里",
+        "LWW 会自动切回单调读路由来修复时钟偏差"
+      ],
+      "answer": 0,
+      "explain": "如果 LWW 依赖实时物理时钟，时钟较快的节点写下了一个“未来”时间戳；随后在真实时间上晚于它的写入因为来自时钟正常的节点、时间戳反而较小，同步合并时就会被 LWW 规则当作“旧写”静默忽略。",
+      "section": "sec_replication_lww"
+    },
+    {
+      "q": "对比文本协同合并里的操作变换（OT）与无冲突复制数据类型（CRDT），两者面对两处并发插入“ice” -> “nice”与“ice!”时，核心思路差异在哪里？",
+      "options": [
+        "OT 给每个字符编不变的唯一 ID，CRDT 靠变换字符数组下标",
+        "OT 绝对不丢失更新，而 CRDT 本质上等同于最后写入者胜（LWW）",
+        "OT 只支持多主服务器间使用，CRDT 只能在单个副本内存使用",
+        "OT 按字符位置索引操作，应用前需依据已执行的并发操作变换下标；CRDT 给每个字符分配不变的唯一 ID 与前驱 ID，无需变换操作"
+      ],
+      "answer": 3,
+      "explain": "OT 记录字符下标，因此当更小位置插入字符时必须变换后续操作的索引（如把插入“!”的索引 3 变为 4，否则会变成“nic!e”）；CRDT 则用唯一不可变字符 ID（如 4B 跟在 3A 后面）定位，按 ID 排序同位置并发插入，不需要操作变换。",
+      "section": "sec_replication_crdts"
+    },
+    {
+      "q": "一个无主复制集群共有 n = 5 个副本。业务读多写少且容忍度如下：读取必须极快且只等 1 个副本响应，写入必须能容忍最多 1 个副本宕机仍可继续，同时希望正常情况下读写能交汇拿到最新值。w 和 r 该如何设置？",
+      "options": [
+        "w = 5, r = 1",
+        "w = 3, r = 3",
+        "w = 4, r = 2",
+        "这样的要求存在矛盾：要让 r = 1 也能与写相交，只能设 w = 5，但这又无法容忍任何写副本宕机"
+      ],
+      "answer": 3,
+      "explain": "要满足仲裁条件 w + r > n（即 w + r > 5），当 r = 1 时必须让 w > 4，只能取 w = 5（等于 n）。一旦 w = n，哪怕仅仅一个副本不可用，所有写入都会失败，因此无法同时满足“r = 1”、“w + r > n”和“容忍 1 个节点不可用写”。",
+      "section": "sec_replication_quorum_condition"
+    },
+    {
+      "q": "在 n = 3, w = 2, r = 2 的无主数据库中，客户端发起一次写入：副本 1 成功写入新值，副本 2 和副本 3 刚好磁盘写满报错。客户端收到失败响应。随后另一个客户端执行仲裁读（r = 2），可能出现什么意外情况？",
+      "options": [
+        "绝对读不到那次写入的值，因为数据库已原子回滚副本 1",
+        "如果客户端正好读到了副本 1 和副本 2，可能读到那次明明已经报告“失败”的写入值（甚至触发读修复将其扩散）",
+        "数据库会强制关闭磁盘满的副本 2 和副本 3 并做全库快照",
+        "只要开启提示移交，客户端就永远不会读到未凑够 w 的写入"
+      ],
+      "answer": 1,
+      "explain": "无主复制没有事务回滚机制：当成功副本数少于 w 时，系统向客户端返回写入失败，但已经在部分副本（副本 1）落盘的新值并不会撤销。只要后续读碰上了副本 1 拿着更大版本号，就会读出这个“已失败”的写入，甚至经读修复推广到其他副本。",
+      "section": "sec_replication_quorum_limitations"
+    },
+    {
+      "q": "面对集群里出现“灰色失效”（节点没有彻底崩溃，但因过载或硬件降级导致请求处理极慢）时，为什么无主架构通常比单主架构表现出更好的尾延迟韧性？",
+      "options": [
+        "无主架构会自动重启所有慢节点并触发全局主从切换",
+        "无主架构使用同步复制锁住慢节点等待其彻底恢复",
+        "无主架构本来就并行向多副本发请求、靠最快的 w 或 r 个响应返回（请求对冲），且无需区分节点到底算健康还是该切主",
+        "无主架构会把所有慢节点直接踢出集群并删除其全部数据"
+      ],
+      "answer": 2,
+      "explain": "单主架构依赖领导者一己之力，主库降级会立刻拖垮延迟，触发切换又可能误判并带来中断；无主架构不区分正常与故障路径，客户端本来就并行请求多副本并取最先返回的几个（请求对冲），直接绕过了变慢的那个副本。",
+      "section": "sec_replication_leaderless_perf"
+    },
+    {
+      "q": "某地区发生大规模网络分区，客户端所在区域只能连上 1 个正常副本（该键原本的 n = 3 归属副本中另 2 个在失联区，w = 2）。系统配置了“宽松仲裁（sloppy quorum）”或 Cassandra 的 ANY 级别。接下来会发生什么？",
+      "options": [
+        "写入能够成功落到本区其他非归属可达副本并配合提示保存，但网络恢复并移交前，按正常归属节点发起的仲裁读读不到这次写入",
+        "写入直接报错拒绝，以绝对保证强一致性",
+        "系统立即绕过故障，把写入同步复制给失联区的 2 个节点",
+        "本地只读副本立即自动选举自己为新领导者并永久接管该键"
+      ],
+      "answer": 0,
+      "explain": "宽松仲裁允许在凑不够原归属 n 节点中的 w 个时，把写入临时写到其他可达节点并记为提示，从而保持极高写入可用性；但因为写入没落进原归属节点集合，直到提示移交回原节点之前，普通仲裁读都看不到这笔数据。",
+      "section": "sec_replication_leaderless_perf"
+    },
+    {
+      "q": "在单副本购物车冲突检测算法（图 6-15）中，服务器收到客户端 1 发来的一条带版本号 `v = 2`、值为 `[milk, flour]` 的写入。此时服务器上该键存着三个兄弟值：版本 1 的 `[milk]`、版本 2 的 `[eggs]` 以及版本 3 的 `[ham]`。服务器应当如何处理这三个旧值？",
+      "options": [
+        "全部删掉，只留新写入的 `[milk, flour]`",
+        "覆盖版本号不高于 2 的 `[milk]` 和 `[eggs]`，保留版本号高于 2、与此次写入并发的版本 3 `[ham]`",
+        "保留版本 1、2、3 全部旧值，把新写入存成第四个兄弟值",
+        "直接拒绝此次写入并报错，要求客户端重算版本号 3"
+      ],
+      "answer": 1,
+      "explain": "客户端带回 `v = 2` 表明它已经见过并合并了版本号 <= 2 的所有值，因此服务器可以安全覆盖版本 1 和 2；但版本 3 在客户端那次读取时还不存在，属于并发写入，必须作为兄弟值保留。",
+      "section": "capturing-the-happens-before-relationship"
+    }
+  ],
+  "flashcards": [
+    {
+      "front": "复制与备份的核心区别是什么？",
+      "back": "复制把一个节点的最新写入尽快同步到其他副本，误删也会同步过去；备份保存过去某一时刻的快照，用来回退恢复历史状态。",
+      "section": "sec_replication_leader"
+    },
+    {
+      "front": "什么是半同步复制（semi-synchronous）？",
+      "back": "单主复制中只配置一个追随者同步复制，其余追随者异步复制。同步节点慢或挂时把一个异步节点切为同步，保证至少两份最新数据且不被任一节点拖死。",
+      "section": "sec_replication_sync_async"
+    },
+    {
+      "front": "什么是零磁盘架构（ZDA）？它有什么核心权衡？",
+      "back": "所有数据直接持久化到对象存储，计算节点磁盘和内存只当缓存，大幅简化运维；代价是对象存储延迟高且按 API 计费，需靠攒批写入平衡。",
+      "section": "sec_replication_new_replica"
+    },
+    {
+      "front": "追随者失效恢复时，如果它离线太久会给领导者带来什么两难？",
+      "back": "领导者要么一直留着未确认日志等它追赶（可能撑爆磁盘），要么删掉旧日志（追随者回来后无法增量追赶，只能全量从备份恢复）。",
+      "section": "follower-failure-catch-up-recovery"
+    },
+    {
+      "front": "单主异步复制执行故障切换有哪些典型隐患？",
+      "back": "会丢弃旧主尚未复制出的已确认写入；可能造成与外部系统不一致（如 GitHub 主键重用泄露数据）；可能发生双主并存的脑裂；超时设太短会引发抖动误切换。",
+      "section": "leader-failure-failover"
+    },
+    {
+      "front": "什么是脑裂（split brain）以及栅栏机制（STONITH）？",
+      "back": "两个节点同时认为自己是领导者并各自接写入的状态。栅栏机制通过强制限制或关掉旧领导者防止双主破坏数据（STONITH 意为爆掉另一个节点的头）。",
+      "section": "leader-failure-failover"
+    },
+    {
+      "front": "基于语句、WAL 传输、逻辑日志三种复制方式的核心取舍是什么？",
+      "back": "语句日志紧凑但怕 NOW()/RAND() 等非确定性；WAL 传输紧耦合磁盘字节格式阻碍不停机升级；逻辑日志按行记录，解耦引擎利于滚动升级和 CDC。",
+      "section": "sec_replication_implementation"
+    },
+    {
+      "front": "最终一致性（eventual consistency）到底承诺了什么、没承诺什么？",
+      "back": "只承诺如果停止写入并等待足够久，所有副本终究会恢复一致；没有承诺复制延迟的时间上限，过载时可能滞后几分钟。",
+      "section": "sec_replication_lag"
+    },
+    {
+      "front": "异步复制延迟容易引发哪三类读取异常？",
+      "back": "1）刚写入就读不到自己提交的数据（需读己之写）；2）先后命中新旧副本看到时光倒流（需单调读）；3）多分片延迟不同看到因果倒置（需一致前缀读）。",
+      "section": "sec_replication_lag"
+    },
+    {
+      "front": "如何在一主多从架构里实现单调读（monotonic reads）？",
+      "back": "确保同一用户按序发出的读请求始终路由到同一个副本（如按用户 ID 哈希选副本，不同用户可去不同副本），该副本挂掉时再切走。",
+      "section": "sec_replication_monotonic_reads"
+    },
+    {
+      "front": "为什么同步多主复制在实际讨论中通常等价于单主复制？",
+      "back": "如果主库 A 写入必须同步复制到 B，那么 A、B 断链时 A 就完全写不进去，等同于把 B 当领导者、A 只是把写转发给 B。",
+      "section": "sec_replication_multi_leader"
+    },
+    {
+      "front": "跨地域部署多主复制时，能保证“用户名唯一”或“余额不能为负”吗？",
+      "back": "不能。各地区主库会独立放行各自看来合法的写入，异步汇总后合在一起就会违反约束；必须强制此类不变式最好用单主系统。",
+      "section": "sec_replication_multi_dc"
+    },
+    {
+      "front": "环形/星形拓扑和全对全拓扑在多主复制下各有什么坑？",
+      "back": "环形和星形只要坏一个节点就打断其他节点间复制流（需人工重配）；全对全容错好但链路速度不一会导致更新消息超车插入消息，破坏因果序。",
+      "section": "problems-with-different-topologies"
+    },
+    {
+      "front": "什么是本地优先软件（local-first software）？它比离线优先多什么要求？",
+      "back": "除支持本地读写和离线优先外，还要求即便软件开发者关闭所有在线服务，应用也能靠开放同步协议（如 Git 般跨托管同步）继续协同工作。",
+      "section": "real-time-collaboration-offline-first-and-local-first-apps"
+    },
+    {
+      "front": "为什么说“最后写入者胜（LWW）”这个名字很有误导性？",
+      "back": "并发写入在客观上根本没有先后之分，时间戳顺序实际接近随机；LWW 真实做法是挑一个保留而静默丢掉其他已成功写入，且易受物理时钟偏差干扰。",
+      "section": "sec_replication_lww"
+    },
+    {
+      "front": "早期亚马逊购物车合并为什么会出现“删掉的商品又复活”的异常？",
+      "back": "它直接对兄弟值集合取并集：设备 1 删了 Book、设备 2 删了 DVD，各自另一份兄弟值里仍留有对方删掉的商品，取并集后全回来了。",
+      "section": "manual-conflict-resolution"
+    },
+    {
+      "front": "OT 与 CRDT 在自动合并并发文本编辑时有什么区别？",
+      "back": "OT 记录字符下标索引，需根据并发操作动态变换索引（如 3 变 4）；CRDT 为每个字符分配不变唯一 ID 和前驱 ID，同位按 ID 排序无需变换。",
+      "section": "sec_replication_crdts"
+    },
+    {
+      "front": "无主复制里节点恢复上线后，靠哪三种机制追赶错过的写入？",
+      "back": "1）读修复（客户端读发现旧副本时写回新值）；2）提示移交（替离线节点暂存提示等恢复后转交）；3）反熵（后台定期巡检比对差异并补齐，不保顺序）。",
+      "section": "sec_replication_read_repair"
+    },
+    {
+      "front": "无主复制中读写仲裁条件 w + r > n 的几何直觉是什么？",
+      "back": "一共 n 个副本，写入确认集合（大小 w）与读取查询集合（大小 r）在数量之和大于 n 时必然相交，保证读集合里至少有一个节点保存着最新值。",
+      "section": "sec_replication_quorum_condition"
+    },
+    {
+      "front": "为什么满足 w + r > n 依然不保证强一致性？举出三个边缘情形。",
+      "back": "1）新副本挂掉从旧副本恢复导致新值数低于 w；2）分片再平衡期间节点视图不一；3）部分成功但未达 w 报错失败的写不会回滚；另有并发读写非单调、时钟偏差和并发写冲突。",
+      "section": "sec_replication_quorum_limitations"
+    },
+    {
+      "front": "什么是请求对冲（request hedging）？为什么无主复制能扛住灰色失效？",
+      "back": "并发向多副本发请求并只采用最先返回的结果以压低尾部延迟。无主复制不区分正常与故障分支，慢节点或降级节点直接被更快的副本响应绕过。",
+      "section": "sec_replication_leaderless_perf"
+    },
+    {
+      "front": "什么是宽松仲裁（sloppy quorum）？它换来了什么、付出了什么？",
+      "back": "网络断开导致凑不齐某键原归属副本时，允许把写临时存到其他可达节点（提示移交）保可用性；代价是在移交归位前普通仲裁读完全看不到这次写入。",
+      "section": "sec_replication_leaderless_perf"
+    },
+    {
+      "front": "分布式系统中如何严格定义两个操作“并发（concurrent）”？",
+      "back": "不看物理时间是否重叠，只看“先发生”关系：既不是 A 先发生于 B，也不是 B 先发生于 A（双方执行时彼此互不知情），它们就是并发的。",
+      "section": "sec_replication_happens_before"
+    },
+    {
+      "front": "版本向量（version vector）在多副本无主数据库里起什么作用？",
+      "back": "为每个键在每个副本上维护独立版本号；客户端读出向量、写回时携带向量，使系统安全跨副本读写并精确区分应覆盖的旧版本与需保留的并发兄弟值。",
+      "section": "version-vectors"
+    }
+  ],
+  "systems": [
+    { "name": "PostgreSQL", "role": "内置单主复制，传统基于物理 WAL 传输，也支持将 WAL 解码为行级事件的逻辑复制" },
+    { "name": "MySQL", "role": "内置单主与可选多主支持，5.1 前默认基于语句复制，现广泛使用带 binlog 位点和 GTID 的基于行逻辑复制" },
+    { "name": "Oracle Data Guard / SQL Server Always On", "role": "企业级关系数据库内置的高可用单主复制功能（Oracle 也常用物理日志传输并支持多主）" },
+    { "name": "MongoDB / Kafka / DRBD", "role": "分别在文档数据库、消息代理和块设备层面采用单主复制的模型代表" },
+    { "name": "CockroachDB / TiDB / etcd", "role": "基于 Raft 等共识协议实现单主复制与自动领导者选举的强一致系统" },
+    { "name": "Amazon DynamoDB", "role": "虽名字相近，但架构上采用基于 Multi-Paxos 共识的单主复制，而非原版 Dynamo 的无主架构" },
+    { "name": "Percona XtraBackup / WAL-G / Litestream", "role": "用于在线拍一致快照搭建新追随者，或将 WAL 和快照归档到对象存储的生态工具" },
+    { "name": "WarpStream / SlateDB / Turbopuffer", "role": "直接将全量数据持久化到对象存储、本地无持久状态的零磁盘架构（ZDA）系统代表" },
+    { "name": "VoltDB", "role": "采用基于语句复制的内存数据库，通过强制事务完全确定性来保证状态机复制一致" },
+    { "name": "YugabyteDB / Redis Enterprise / pglogical", "role": "支持跨地区多主复制或扩展组件的代表产品（Redis Enterprise 亦内置 CRDT）" },
+    { "name": "CouchDB / PouchDB", "role": "保留并发写入为“兄弟值”交由应用消解冲突的文档数据库与开源离线同步引擎" },
+    { "name": "Automerge / Yjs / ShareDB", "role": "面向 JSON 数据的开源协同同步引擎，前两者基于 CRDT，ShareDB 基于操作变换（OT）" },
+    { "name": "Google Docs / Figma / Linear", "role": "界面立即响应本地编辑再异步广播协同变更的现代实时协作多主应用代表（Google Docs 使用 OT）" },
+    { "name": "Amazon Dynamo (2007 论文)", "role": "复兴无主复制架构的奠基论文，提出读写仲裁、提示移交、读修复和宽松仲裁组合" },
+    { "name": "Riak / Apache Cassandra / ScyllaDB", "role": "受 Dynamo 启发的开源无主数据库；Cassandra/ScyllaDB 偏重 LWW 与多级仲裁，Riak 结合 CRDT 与点状版本向量" }
+  ],
+  "demoIdeas": [
+    {
+      "title": "复制延迟与三大一致性异常沙盒",
+      "section": "sec_replication_lag",
+      "description": "布置 1 个领导者与 2 个可独立调节复制延迟滑块的追随者（含跨分片场景）。让读者发帖、改个人资料、发起问答对话并在随机从库间连刷读取，亲眼触发读不到自己的更新、评论闪现消失的时光倒流、以及 Cake 夫人先答后问的因果颠倒；随后开启写主路由、按用户 ID 固定副本和因果同片策略观察异常消除。"
+    },
+    {
+      "title": "OT vs CRDT 与版本向量合并实验室",
+      "section": "sec_replication_crdts",
+      "description": "上半场并行演练“ice”首尾并发插入“n”和“!”：左侧展示 OT 若不变换索引 3 会得出“nic!e”而变换成 4 得到“nice!”，右侧展示 CRDT 如何靠不可变字符 ID（4B 跟在 3A 后）直接收敛；下半场还原图 6-15 的五步并发购物车（milk、eggs、flour、ham、bacon），让读者拖拽发送先后顺序并查看版本向量如何判定覆盖与并存兄弟值。"
+    },
+    {
+      "title": "无主仲裁 w + r > n 与边缘漏洞模拟器",
+      "section": "sec_replication_quorum_limitations",
+      "description": "让读者自由调整副本数 n（3 或 5）、w、r，实时高亮写入确认节点与读取查询节点的交集，并可点击注入四类故障：慢节点灰失效触发请求对冲、部分写失败（< w）不回滚却被后续读命中、节点故障后从旧副本恢复破坏仲裁、以及全区断网开启宽松仲裁后暂存与提示移交恢复全过程。"
+    }
+  ]
+}
